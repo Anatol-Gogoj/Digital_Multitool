@@ -2116,8 +2116,11 @@ class InstrumentControlGUI:
         # interleaved write/read pairs on one wire (audit 2026-07-25).
         self.lcr_stop_continuous()
         try:
-            freqs = self._parse_sweep_axis('freq', 20, 500000, 'Frequency')
-            volts = self._parse_sweep_axis('volt', 0.01, 2.0, 'Voltage')
+            # The driver's own limits, so the sweep and Apply agree (#483)
+            freqs = self._parse_sweep_axis('freq', BK894.FREQ_MIN_HZ,
+                                           BK894.FREQ_MAX_HZ, 'Frequency')
+            volts = self._parse_sweep_axis('volt', BK894.VOLT_MIN,
+                                           BK894.VOLT_MAX, 'Voltage')
             dwell = float(self.sw_dwell.get())
             n_samples = int(self.sw_samples.get())
             isd = float(self.sw_isd.get())
@@ -2151,7 +2154,7 @@ class InstrumentControlGUI:
         if self._bg_busy & {'lcr-io', 'lcr-corr'}:
             self.sw_status.config(
                 text="LCR still busy (a read, Apply, correction or the "
-                     "previous sweep) -- press Start Sweep again in a moment",
+                     "previous sweep). Press Start Sweep again in a moment.",
                 foreground=uc.TEXT_ALERT)
             return
         try:
@@ -7896,10 +7899,14 @@ class InstrumentControlGUI:
             volt = float(self.lcr_volt.get())
             bias_v = float(self.lcr_bias_volt.get())
             avg = int(self.lcr_avg.get())
+            speed = self.lcr_speed.get() or 'MED'
+            # Every range the setters below check, before any of them
+            # sends: a bad voltage used to be refused only after the mode
+            # and frequency had gone to the meter (#483).
+            self.lcr.validate_config(mode, freq, volt, speed, avg, bias_v)
         except (TypeError, ValueError) as e:
             messagebox.showerror("Configuration Error", str(e))
             return
-        speed = self.lcr_speed.get() or 'MED'
         bias_on = self.lcr_bias_on.get()
         autorange = self.lcr_autorange.get()
 

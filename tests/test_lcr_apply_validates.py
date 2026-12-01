@@ -13,8 +13,9 @@ auto-range had been sent. What is pinned here:
   exactly one Configuration Error carrying the setter's own message, and
   leaves `lcr_applied_mode` and the busy keys as they were;
 * a valid Apply sends the same commands, in the same order, as before;
-* `lcr_applied_mode` changes only when every command went out, so a
-  transport error part way through leaves it alone.
+* `lcr_applied_mode` follows the mode once `:FUNC:IMP` went out, so a
+  transport error later in the sequence does not leave readouts labeled
+  by the old mode; an error on `:FUNC:IMP` itself leaves it alone.
 
 The meter is the REAL `BK894` driver with its transport stubbed, and
 Apply runs the REAL `apply_lcr_config` and `_run_bg` on a Tk-free stub app
@@ -221,20 +222,26 @@ def test_the_ranges_ends_are_accepted():
         assert len(lcr.sent) == len(GOOD_SENT), lcr.sent
 
 
-def test_applied_mode_changes_only_when_every_command_went_out():
-    # A transport error part way through is not a validation refusal:
-    # the mode went out, but Apply did not finish, and the label stays
-    # where it was (one Configuration Error, the busy key let go).
-    lcr = FakeLCR(fail_on=':VOLT')
-    app = _App(lcr)
-    with _Boxes() as boxes:
-        app.apply()
-    assert lcr.sent == GOOD_SENT[:2], lcr.sent
-    assert [(k, a[0]) for k, a in boxes.calls] == \
-        [('showerror', 'Configuration Error')], boxes.calls
-    assert 'VI_ERROR_TMO' in boxes.calls[0][1][1]
-    assert app.lcr_applied_mode == 'CSRS', app.lcr_applied_mode
-    assert app._bg_busy == set(), app._bg_busy
+def test_applied_mode_follows_the_mode_that_went_out():
+    # A transport error part way through is not a validation refusal.
+    # After :FUNC:IMP went out the meter is in the new mode, so the label
+    # follows it even though Apply did not finish; an error on :FUNC:IMP
+    # itself leaves the label where it was. Either way: one Configuration
+    # Error, the busy key let go, no "configured" status.
+    for fail_on, sent, label in ((':VOLT', GOOD_SENT[:2], 'CPD'),
+                                 (':BIAS:STAT', GOOD_SENT[:-1], 'CPD'),
+                                 (':FUNC:IMP', [], 'CSRS')):
+        lcr = FakeLCR(fail_on=fail_on)
+        app = _App(lcr)
+        with _Boxes() as boxes:
+            app.apply()
+        assert lcr.sent == sent, (fail_on, lcr.sent)
+        assert [(k, a[0]) for k, a in boxes.calls] == \
+            [('showerror', 'Configuration Error')], (fail_on, boxes.calls)
+        assert 'VI_ERROR_TMO' in boxes.calls[0][1][1]
+        assert app.lcr_applied_mode == label, (fail_on, app.lcr_applied_mode)
+        assert app._bg_busy == set(), (fail_on, app._bg_busy)
+        assert app.status_bar.text is None, (fail_on, app.status_bar.text)
 
 
 def test_apply_while_the_meter_is_busy_sends_nothing():

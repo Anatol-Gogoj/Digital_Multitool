@@ -7909,9 +7909,14 @@ class InstrumentControlGUI:
             return
         bias_on = self.lcr_bias_on.get()
         autorange = self.lcr_autorange.get()
+        # The mode once :FUNC:IMP has gone out, so a transport error later
+        # in the sequence does not leave readouts labeled by the old mode
+        # (#483).
+        sent_mode = []
 
         def work():
             self.lcr.set_mode(mode)
+            sent_mode.append(mode.upper())
             self.lcr.set_frequency(freq)
             self.lcr.set_voltage(volt)
             self.lcr.set_aperture(speed, avg)
@@ -7921,10 +7926,11 @@ class InstrumentControlGUI:
             time.sleep(0.3)
 
         def done(_result, error):
+            if sent_mode:
+                self.lcr_applied_mode = sent_mode[0]
             if error:
                 messagebox.showerror("Configuration Error", str(error))
                 return
-            self.lcr_applied_mode = mode.upper()
             bias_note = f", bias {bias_v:g} V ON" if bias_on else ""
             self.status_bar.config(
                 text=f"LCR configured: {mode}, {freq} Hz, {volt} V"

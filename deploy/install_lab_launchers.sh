@@ -9,9 +9,175 @@
 #       Desktop and marks them trusted IN THAT user's session, so the desktop
 #       icons launch on double-click automatically.
 #
-#  Run as root:  sudo bash ~/install_lab_launchers.sh
+#    3) The bench marker (#523), on instrument benches only: without it the
+#       app runs view-only, and it carries the signal generator's LAN address
+#       so no instrument address lives in the repo.
+#
+#  Run as root:  sudo bash ~/install_lab_launchers.sh [options]
+#  On an instrument bench, the first time:
+#    sudo bash ~/install_lab_launchers.sh --sg-resource TCPIP0::<sg-address>::INSTR
+#  Later runs without options keep the marker as it is; a marking run keeps
+#  the values it is not given. --help lists the options.
 # ============================================================================
 set -euo pipefail
+
+# --- Options: the bench marker (#523) -----------------------------------------
+# The app (bench_marker.py) reads this file; keep the path, the keys and the
+# resource pattern in step with it.
+MARKER_DIR=/etc/digital-multitool
+MARKER="$MARKER_DIR/bench.conf"
+MARK_BENCH=0
+UNMARK=0
+SG_RES=""
+SG_RES_GIVEN=0
+NO_SG_LAN=0
+HV_BENCH=""
+# VXI-11 only (the LAN path verified 2026-07-22): TCPIP[n]::host[::instN]::INSTR
+SG_RES_RE='^TCPIP[0-9]*::[A-Za-z0-9._-]+(::inst[0-9]+)?::INSTR$'
+
+usage() {
+    cat <<'USAGE'
+Usage: sudo bash install_lab_launchers.sh [--bench] [--sg-resource RES]
+                 [--no-sg-lan] [--hv-bench yes|no] [--unmark-bench]
+  (no options)       install the launchers; leave any bench marker as it is
+  --bench            mark this PC as an instrument bench (SG over USB only,
+                     unless the existing marker already has a LAN resource)
+  --sg-resource RES  mark it, with the signal generator's LAN VISA resource,
+                     for example TCPIP0::<sg-address>::INSTR (implies --bench)
+  --no-sg-lan        with --bench: drop the SG LAN resource (USB only)
+  --hv-bench yes|no  with --bench or --sg-resource: record whether HV work
+                     is allowed on this bench (recorded only, nothing
+                     enforces it yet); never marks a PC by itself
+  --unmark-bench     remove the marker: Digital Multitool goes view-only here
+A marking run keeps the existing marker's values for anything not given.
+USAGE
+}
+
+die_usage() {
+    echo "install_lab_launchers.sh: $1" >&2
+    usage >&2
+    exit 2
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --bench) MARK_BENCH=1 ;;
+        --sg-resource)
+            [ $# -ge 2 ] || die_usage "--sg-resource needs a value"
+            SG_RES="$2"; SG_RES_GIVEN=1; MARK_BENCH=1; shift ;;
+        --sg-resource=*) SG_RES="${1#*=}"; SG_RES_GIVEN=1; MARK_BENCH=1 ;;
+        --no-sg-lan) NO_SG_LAN=1 ;;
+        --hv-bench)
+            [ $# -ge 2 ] || die_usage "--hv-bench needs yes or no"
+            HV_BENCH="$2"; shift ;;
+        --hv-bench=*) HV_BENCH="${1#*=}" ;;
+        --unmark-bench) UNMARK=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) die_usage "unknown option: $1" ;;
+    esac
+    shift
+done
+if [ "$UNMARK" = 1 ] && { [ "$MARK_BENCH" = 1 ] || [ "$NO_SG_LAN" = 1 ] \
+                          || [ -n "$HV_BENCH" ]; }; then
+    die_usage "--unmark-bench cannot be combined with other marker options"
+fi
+# Neither of these may turn a desk PC into a bench on its own
+if [ -n "$HV_BENCH" ] && [ "$MARK_BENCH" = 0 ]; then
+    die_usage "--hv-bench needs --bench or --sg-resource"
+fi
+if [ "$NO_SG_LAN" = 1 ] && [ "$MARK_BENCH" = 0 ]; then
+    die_usage "--no-sg-lan needs --bench"
+fi
+if [ "$NO_SG_LAN" = 1 ] && [ "$SG_RES_GIVEN" = 1 ]; then
+    die_usage "--no-sg-lan cannot be combined with --sg-resource"
+fi
+if [ "$SG_RES_GIVEN" = 1 ] && ! [[ "$SG_RES" =~ $SG_RES_RE ]]; then
+    die_usage "--sg-resource must look like TCPIP0::<sg-address>::INSTR (got '$SG_RES')"
+fi
+case "$HV_BENCH" in
+    ""|yes|no) ;;
+    *) die_usage "--hv-bench takes yes or no (got '$HV_BENCH')" ;;
+esac
+# A WSL copy is never a bench; the app refuses it anyway (bench_marker.is_wsl)
+if [ "$MARK_BENCH" = 1 ] \
+   && { grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null \
+        || [ -n "$(ls -d /proc/sys/fs/binfmt_misc/WSLInterop* 2>/dev/null)" ]; }; then
+    echo "install_lab_launchers.sh: this is WSL, not an instrument bench; refusing to write the bench marker" >&2
+    exit 1
+fi
+if [ "$(id -u)" != 0 ]; then
+    echo "install_lab_launchers.sh: run as root (sudo bash $0 ...)" >&2
+    exit 1
+fi
+
+# marker_value KEY: the existing marker's last value for KEY ('' if none),
+# read as the app reads it: byte order mark and CRs dropped, the key matched
+# without regard to case or repeated spaces
+marker_value() {
+    [ -f "$MARKER" ] || return 0
+    local pat="${1// /[[:space:]]\\+}"
+    sed -e '1s/^\xef\xbb\xbf//' "$MARKER" | tr -d '\r' \
+        | sed -n "s/^[[:space:]]*${pat}[[:space:]]*:[[:space:]]*//Ip" \
+        | tail -n 1 | sed 's/[[:space:]]*$//'
+}
+
+# --- M) Bench marker (#523) ----------------------------------------------------
+# Its presence is what lets Digital Multitool drive instruments on this PC;
+# without it the app runs view-only, as on Windows or WSL. Root-owned, 0644
+# (the app refuses one that is not), written to a temp file and moved into
+# place so the app never reads half. Settled first, so a later step that
+# fails cannot leave it half-changed.
+if [ "$UNMARK" = 1 ]; then
+    rm -f "$MARKER"
+    echo "M) removed the bench marker $MARKER: Digital Multitool is view-only here"
+elif [ "$MARK_BENCH" = 1 ]; then
+    # values not given on this run carry over from the existing marker
+    if [ "$SG_RES_GIVEN" = 0 ] && [ "$NO_SG_LAN" = 0 ]; then
+        SG_RES="$(marker_value 'SG LAN resource')"
+        if [ -n "$SG_RES" ] && ! [[ "$SG_RES" =~ $SG_RES_RE ]]; then
+            echo "M) dropping the existing marker's invalid SG LAN resource '$SG_RES'"
+            SG_RES=""
+        fi
+    fi
+    if [ -z "$HV_BENCH" ]; then
+        HV_BENCH="$(marker_value 'HV bench' | tr '[:upper:]' '[:lower:]')"
+        case "$HV_BENCH" in
+            ""|yes|no) ;;
+            *) echo "M) dropping the existing marker's invalid HV bench '$HV_BENCH'"
+               HV_BENCH="" ;;
+        esac
+    fi
+    install -d -m 0755 -o root -g root "$MARKER_DIR"
+    tmp="$(mktemp "$MARKER_DIR/.bench.conf.XXXXXX")"
+    {
+        echo "# Digital Multitool bench marker (#523), written by"
+        echo "# install_lab_launchers.sh on $(date -Iseconds)."
+        echo "# Its presence lets the app drive instruments on this PC."
+        echo "# Re-run the installer to change it; --unmark-bench removes it."
+        if [ -n "$SG_RES" ]; then
+            echo "SG LAN resource: $SG_RES"
+        fi
+        if [ -n "$HV_BENCH" ]; then
+            echo "HV bench: $HV_BENCH"
+        fi
+    } > "$tmp"
+    chmod 0644 "$tmp"
+    chown root:root "$tmp"
+    mv -f "$tmp" "$MARKER"
+    echo "M) wrote the bench marker $MARKER:"
+    sed 's/^/   /' "$MARKER"
+    if [ -z "$SG_RES" ]; then
+        echo "   (no SG LAN resource: the signal generator connects over USB only,"
+        echo "    and arb upload, which is LAN-only, is unavailable)"
+    fi
+    echo "   Restart Digital Multitool to pick it up."
+elif [ -f "$MARKER" ]; then
+    echo "M) kept the bench marker $MARKER as it is"
+else
+    echo "M) no bench marker: Digital Multitool stays view-only on this PC."
+    echo "   On an instrument bench, re-run with"
+    echo "   --sg-resource TCPIP0::<sg-address>::INSTR (or --bench for USB only)."
+fi
 
 APPDIR=/usr/share/applications
 HELPER=/usr/local/bin/scpi-lab-desktop-icons.sh

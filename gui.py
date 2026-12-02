@@ -37,6 +37,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime
+import bench_marker
 import bench_profiles
 from bench_profiles import BenchProfileStore
 import continuous_log
@@ -271,12 +272,19 @@ CAM_FOCUS_LABEL_PX = 24
 
 SG_LOAD_HIGHZ = 'High-Z'   # UI label for the SCPI 'HZ' (high impedance) token
 
+# Which machine may drive instruments, and the SG's LAN resource, come
+# from the bench marker that deploy/install_lab_launchers.sh writes on each
+# instrument bench (#523; bench_marker.py). No marker, or WSL, means
+# view-only. Read once at import.
+BENCH = bench_marker.resolve()
+
 # Signal generator over LAN. Arb upload works only over the wire (USB's
 # 52-byte cap blocks it), so the GUI prefers LAN and falls back to USB.
-# The box is statically set to 192.168.71.230; override with SCPI_SG_LAN
-# (empty string disables the LAN attempt entirely). Verified 2026-07-22.
-SG_LAN_RESOURCE = os.environ.get('SCPI_SG_LAN',
-                                 'TCPIP0::192.168.71.230::INSTR')
+# The address is the marker's `SG LAN resource` (LAN path verified
+# 2026-07-22); SCPI_SG_LAN overrides it for testing on a marked bench
+# (empty string disables the LAN attempt), and the footer says so.
+# Empty = USB only.
+SG_LAN_RESOURCE = BENCH.sg_resource
 
 
 def sldea_run_lock(lock, cam_exp, cam_gain):
@@ -841,17 +849,22 @@ def draw_preview_splash(img, headline, reason, stamp=None):
         y += (box[3] - box[1]) + gap
     return out
 
-# Instrument I/O works only on the Linux bench box (pyvisa-py drives the
-# USB-TMC boxes via libusb with a udev/blacklist setup that exists only
-# there). On Windows/macOS the app still runs: Battery Data and Webcam
-# are fully functional, and every instrument tab stays editable so
-# presets/bench profiles can be prepared -- only connecting is locked out.
-INSTRUMENTS_SUPPORTED = sys.platform.startswith('linux')
-NOT_LINUX_SHORT = "Linux bench only -- view/edit (presets OK)"
-NOT_LINUX_NOTE = ("Instrument control needs the Linux bench PC "
-                  f"(this is {sys.platform}). Battery Data and Webcam are "
-                  "fully functional here, and instrument settings can "
-                  "still be edited and saved as presets/profiles.")
+# Instrument I/O works only on a Linux instrument bench that carries the
+# bench marker (#523). pyvisa-py drives the USB-TMC boxes via libusb with a
+# udev/blacklist setup that exists only there, and the marker keeps a WSL
+# or non-bench Linux copy with a LAN route from becoming a second writer
+# to the SG. Everywhere else the app still runs: Battery Data and Webcam
+# work, and every instrument tab stays editable so presets/bench profiles
+# can be prepared -- only connecting is locked out. The NOT_LINUX_* names
+# predate the marker; the texts now name the actual reason.
+INSTRUMENTS_SUPPORTED = BENCH.supported
+NOT_LINUX_SHORT = bench_marker.view_only_short(BENCH)
+NOT_LINUX_NOTE = bench_marker.view_only_note(BENCH)
+NOT_SUPPORTED_STATUS = bench_marker.view_only_status(BENCH)
+# Update Software is a Linux-launcher job, not instrument control: it keeps
+# its old platform gate so a bench that has not got its marker yet can
+# still update.
+UPDATE_SUPPORTED = sys.platform.startswith('linux')
 
 class InstrumentControlGUI:
     def __init__(self, root, progress=None):
@@ -890,7 +903,7 @@ class InstrumentControlGUI:
         tools_menu.add_command(
             label="Update Software…",
             command=self.open_update_software,
-            state=('normal' if INSTRUMENTS_SUPPORTED else 'disabled'))
+            state=('normal' if UPDATE_SUPPORTED else 'disabled'))
         menubar.add_cascade(label="Tools", menu=tools_menu)
         self.root.config(menu=menubar)
         self._updating = False
@@ -1116,8 +1129,18 @@ class InstrumentControlGUI:
         """
         footer = tk.Frame(parent)
         footer.pack(side=tk.BOTTOM, fill=tk.X)
-        self.version_label = tk.Label(footer, text=version_string(), bd=1,
-                                      relief=tk.SUNKEN, anchor=tk.E, padx=8)
+        # The SCPI_SG_LAN test override, or an SG LAN resource ignored as
+        # invalid, stays visible beside the version (#523). Same label, so
+        # it keeps the version's packing guarantee.
+        version_text = version_string()
+        sg_note = bench_marker.sg_footer_note(BENCH)
+        label_opts = {}
+        if sg_note:
+            version_text = f"{sg_note}  |  {version_text}"
+            label_opts['fg'] = uc.TEXT_ALERT   # words carry it, color repeats
+        self.version_label = tk.Label(footer, text=version_text, bd=1,
+                                      relief=tk.SUNKEN, anchor=tk.E, padx=8,
+                                      **label_opts)
         self.version_label.pack(side=tk.RIGHT)
         self.status_bar = tk.Label(footer, text="Ready", bd=1,
                                    relief=tk.SUNKEN, anchor=tk.W)
@@ -1521,9 +1544,7 @@ class InstrumentControlGUI:
             for label in (self.lcr_status, self.scope_status,
                           self.sg_status, self.psu_status, self.dmm_status):
                 label.config(text=NOT_LINUX_SHORT, fg=uc.TEXT_ALERT)
-            self.status_bar.config(
-                text="Non-Linux platform: instrument tabs are view/edit "
-                     "only; Battery Data and Webcam are fully available")
+            self.status_bar.config(text=NOT_SUPPORTED_STATUS)
             return
         for label in (self.lcr_status, self.scope_status, self.sg_status,
                       self.psu_status, self.dmm_status):
@@ -1548,7 +1569,12 @@ class InstrumentControlGUI:
     @staticmethod
     def _connect_sg():
         """Connect the signal generator LAN-first (arb upload is LAN-only),
-        USB fallback. Runs in a worker thread -- no Tk here."""
+        USB fallback. Runs in a worker thread -- no Tk here. The LAN
+        resource comes from the bench marker (SG_LAN_RESOURCE, #523); a
+        view-only machine never gets here (callers check
+        INSTRUMENTS_SUPPORTED), and this refuses on its own as well."""
+        if not INSTRUMENTS_SUPPORTED:
+            raise RuntimeError(NOT_LINUX_SHORT)
         if SG_LAN_RESOURCE and _lan_reachable(SG_LAN_RESOURCE):
             try:
                 return BK4055B(resource=SG_LAN_RESOURCE)

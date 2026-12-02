@@ -341,6 +341,57 @@ def sldea_run_going(app):
                 or getattr(app, '_sldea_starting', False))
 
 
+def sldea_dry_sg_refusal(sg, ch):
+    """Why a DRY SLDEA run set to SG CH`ch` must not start yet, as a
+    (short, full) pair, or None when the channel's output reads OFF (#522).
+
+    A DRY run sends nothing to the generator, but a channel an earlier
+    Apply, stepped capture or the front panel left ON at a level still
+    drives the Trek, so the run would be filed as dry with real kV on the
+    DEA. The reads are the two `_sg_fetch_channel` runs at every connect
+    and Read Instrument (OUTP?, then BSWV? only when the output is ON, to
+    name what it is putting out), both under the SG's I/O lock so no other
+    thread's query lands between them, and both echo-checked: a reply left
+    over from a timed-out query must not read as this channel's OFF. A
+    read that fails refuses the run too: an output that cannot be read is
+    not known to be OFF. Called on the Tk thread from the start gate; a
+    dead link blocks it for the driver's timeout (BK4055B.TIMEOUT_MS)."""
+    try:
+        with _io_lock(sg):
+            outp = sg.get_output_dict(ch, check_echo=True)
+            bswv = None
+            if outp.get('state'):
+                try:
+                    bswv = sg.get_basic_wave_dict(ch, check_echo=True)
+                except Exception:
+                    bswv = None           # still ON; say what is known
+    except Exception as e:
+        err = f"{type(e).__name__}: {e}"
+        if len(err) > 120:
+            err = err[:117] + '...'
+        return (
+            f"SG CH{ch} did not answer the DRY run's output check",
+            f"A DRY run reads SG CH{ch} before it starts, to make sure the "
+            f"channel's output is OFF: the run sends nothing to the "
+            f"generator, but a channel left ON still drives the Trek. The "
+            f"read failed ({err}), so the output is not known to be OFF. "
+            f"Check the generator (Signal Gen tab → Read Instrument), then "
+            f"press ▶ Run again.")
+    if not outp.get('state'):
+        return None
+    if bswv is None:
+        what = "waveform and offset not read"
+    else:
+        ofst = bswv.get('OFST')
+        ofst = f"{ofst:g}" if isinstance(ofst, (int, float)) else str(ofst)
+        what = f"{bswv.get('WVTP', '?')}, offset {ofst} V"
+    return (
+        f"SG CH{ch}, the run's channel, has its output ON",
+        f"SG CH{ch} output is ON ({what}). A DRY run sends nothing to the "
+        f"generator, but the Trek can still be live. Switch CH{ch} OFF "
+        f"first (Signal Gen tab → Output).")
+
+
 def sldea_alarm(app, show, title, text):
     """Show one of an SLDEA run's own alarm boxes, `show(title, text)`
     (messagebox.showerror for HV NOT ZEROED, showwarning for why a run
@@ -3801,7 +3852,8 @@ class InstrumentControlGUI:
         but the parents."""
         self.sldea_dryrun = tk.BooleanVar(value=True)
         self.sldea_dry_cb = tk.Checkbutton(
-            runf, text="DRY RUN — HV OFF", variable=self.sldea_dryrun,
+            runf, text="DRY RUN (sends nothing to the SG)",
+            variable=self.sldea_dryrun,
             command=self._sldea_dry_toggle, font=('TkDefaultFont', 10, 'bold'),
             indicatoron=True, padx=6)
         # the same drawn box as every ttk checkbox (#407): on X11 the
@@ -4140,9 +4192,12 @@ class InstrumentControlGUI:
     def _sldea_dry_toggle(self):
         # The checkbox TEXT must state the current mode, not just tint it:
         # in LIVE mode it used to still read 'DRY RUN — HV OFF' (audit
-        # 2026-07-25 — color was the only signal).
+        # 2026-07-25 — color was the only signal). DRY says only what the
+        # software controls (#522): it sends nothing to the SG, but it
+        # cannot switch the Trek's HV off, so 'HV OFF' promised what
+        # it could not check.
         if self.sldea_dryrun.get():
-            self.sldea_dry_cb.config(text="DRY RUN — HV OFF",
+            self.sldea_dry_cb.config(text="DRY RUN (sends nothing to the SG)",
                                      bg=uc.ROW_DRY, fg=uc.TEXT,
                                      selectcolor=uc.ROW_DRY)
             self.sldea_run_btn.config(text="▶ Run (DRY)", bg=uc.FILL_DRY,
@@ -4802,14 +4857,29 @@ class InstrumentControlGUI:
                     f"run's channel, is still stopping: it finishes its "
                     f"write and switches CH{sgch} OFF first. That usually "
                     f"takes a moment."))
-        if not dry and 'sg-io' in self._bg_busy:
+        # A DRY run with the SG connected reads its channel (#522): an
+        # output left ON drives the Trek though the run sends nothing. A
+        # Signal Gen tab command in flight holds it off first, as it does a
+        # LIVE run: an Output ON landing after the read would switch the
+        # channel on behind the check, and the read would only queue
+        # behind it on the SG's lock. With no SG there is nothing to read,
+        # and sldea_run's start line says "SG not checked".
+        sg = getattr(self, 'sg', None)
+        if 'sg-io' in self._bg_busy and (not dry or sg is not None):
             reasons.append((
                 "a Signal Gen tab command is still being sent",
                 "A command from the Signal Gen tab (Apply, Output, Fire or "
-                "Read Instrument) is still being sent. A write "
-                "that landed after this run had set up its channel could "
-                "change the drive under it. It finishes by itself, usually "
-                "within seconds."))
+                "Read Instrument) is still being sent. "
+                + ("This DRY run checks that its channel's output is OFF, "
+                   "and a command landing after that check could switch it "
+                   "on." if dry else
+                   "A write that landed after this run had set up its "
+                   "channel could change the drive under it.")
+                + " It finishes by itself, usually within seconds."))
+        elif dry and sg is not None:
+            refusal = sldea_dry_sg_refusal(sg, sgch)
+            if refusal is not None:
+                reasons.append(refusal)
         return reasons, ask, job
 
     def _sldea_start_gate(self, sgch, dry, allowed=None, final=False):
@@ -5236,9 +5306,18 @@ class InstrumentControlGUI:
             self.sldea_run_btn.config(state='disabled')
             self.sldea_abort_btn.config(state='normal')
             self._sldea_elapsed = 0.0
+            # A DRY run's start line says whether its SG channel was read
+            # OFF at the commit check above (#522). Nothing from there to
+            # here yields to Tk, so self.sg is the handle that check saw.
+            if not dry:
+                sg_note = ''
+            elif self.sg is not None:
+                sg_note = f"  [SG CH{sgch} checked: output OFF]"
+            else:
+                sg_note = "  [SG not checked: not connected]"
             self._sldea_log(
                 f"{'DRY-RUN' if dry else 'LIVE HV'} start — {p.summary()}"
-                + f"  [{wd_log}]"
+                + f"  [{wd_log}]" + sg_note
                 + (f"  [telemetry: {tel_hz:g} Hz → "
                    f"{sldea_profile.TELEMETRY_FILENAME}]" if tel_on else "")
                 + (f"  [video: {vid_fps:g} fps → "

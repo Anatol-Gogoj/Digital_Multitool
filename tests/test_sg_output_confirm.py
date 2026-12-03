@@ -416,7 +416,8 @@ def test_a_resistive_load_gives_no_kv_figure_as_the_level():
     assert "Load: 50 ohm" in text, text
     assert "= 5 kV" not in text, text
     assert "Peak: 5 V as set for the load below" in text, text
-    assert "more than 5 kV at the DEA is possible" in text, text
+    assert "more than 5 kV at the DEA may be possible" in text, text
+    assert "Trek's" not in text, "no unsourced claim about the Trek input"
     assert "set Load to High-Z" in text, text
     assert "doubl" not in text.lower() and "twice" not in text.lower()
 

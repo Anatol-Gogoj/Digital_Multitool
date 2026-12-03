@@ -727,8 +727,8 @@ def sg_output_on_text(channel, data, error=None):
     The peak is |offset| + Vpp/2 (|offset| for DC): the largest level the
     channel reaches, whichever way the polarity setting turns the
     waveform. It is given in kV at the DEA only for a High-Z load: with a
-    resistive load set, the level into the Trek's high-impedance input
-    can be higher than the set one (general generator behavior, not
+    resistive load set, the level into an input of higher impedance can be
+    higher than the set one (general generator behavior, not
     bench-verified on the 4055B), so the box says that instead of a
     number. NOISE, a waveform type the app does not know, and a read
     missing the amplitude or offset give no peak. Modulation and sweep
@@ -778,9 +778,9 @@ def sg_output_on_text(channel, data, error=None):
                      f"if this channel feeds the Trek")
     else:
         lines.append(f"  Peak: {volts(peak)} as set for the load below. Into "
-                     f"a high-impedance input such as the Trek's the level "
+                     f"an input of higher impedance than that load the level "
                      f"can be higher (not bench-checked on this generator), "
-                     f"so more than {peak + 0.0:.6g} kV at the DEA is "
+                     f"so more than {peak + 0.0:.6g} kV at the DEA may be "
                      f"possible: set Load to {SG_LOAD_HIGHZ} first")
     lines.append("  Load: " + (SG_LOAD_HIGHZ if load == 'HZ'
                                else f"{load} ohm" if load else "not read"))
@@ -8773,11 +8773,14 @@ class InstrumentControlGUI:
             # Drained and echo-checked like the sweep's read-back, so a
             # reply left over from a query that timed out is refused (the
             # box then says it could not read) rather than quoted as this
-            # channel's level (#520 review).
+            # channel's level (#520 review). The lock spans only the drain
+            # and the first query, so an Abort or a close waits for one
+            # query at most, as before; OUTP?'s own echo check catches a
+            # late reply on its own.
             with _io_lock(sg):
                 sg._drain()
                 bswv = sg.get_basic_wave_dict(channel, check_echo=True)
-                outp = sg.get_output_dict(channel, check_echo=True)
+            outp = sg.get_output_dict(channel, check_echo=True)
             return self._sg_fetch_channel(channel, bswv=bswv, outp=outp)
 
         def asked(data, error):

@@ -350,14 +350,22 @@ def sldea_dry_sg_refusal(sg, ch):
     drives the Trek, so the run would be filed as dry with real kV on the
     DEA. The reads are the two `_sg_fetch_channel` runs at every connect
     and Read Instrument (OUTP?, then BSWV? only when the output is ON, to
-    name what it is putting out), both under the SG's I/O lock so no other
-    thread's query lands between them, and both echo-checked: a reply left
-    over from a timed-out query must not read as this channel's OFF. A
-    read that fails refuses the run too: an output that cannot be read is
-    not known to be OFF. Called on the Tk thread from the start gate; a
-    dead link blocks it for the driver's timeout (BK4055B.TIMEOUT_MS)."""
+    name what it is putting out). They are drained, asked and echo-checked
+    under one hold of the SG's I/O lock, as the #65 sweep's read-backs are:
+    the echo check stops a reply to another query passing as this one's,
+    and the drain first discards a late reply to an identical OUTP? (from
+    Continuous Logging, a Read Instrument, or this gate's own earlier call)
+    that the echo check cannot tell apart. A read that fails refuses the
+    run too: an output that cannot be read is not known to be OFF.
+
+    Called on the Tk thread from the start gate. Against a dead link it
+    holds the window for the wait for the lock (another thread's query on
+    the same dead link: up to the driver's timeout, BK4055B.TIMEOUT_MS,
+    5 s) plus its own OUTP? timeout, then refuses; an ON reply adds the
+    BSWV? read."""
     try:
         with _io_lock(sg):
+            sg._drain()
             outp = sg.get_output_dict(ch, check_echo=True)
             bswv = None
             if outp.get('state'):
@@ -370,7 +378,7 @@ def sldea_dry_sg_refusal(sg, ch):
         if len(err) > 120:
             err = err[:117] + '...'
         return (
-            f"SG CH{ch} did not answer the DRY run's output check",
+            f"SG CH{ch} could not be read for the DRY run's output check",
             f"A DRY run reads SG CH{ch} before it starts, to make sure the "
             f"channel's output is OFF: the run sends nothing to the "
             f"generator, but a channel left ON still drives the Trek. The "
@@ -389,7 +397,9 @@ def sldea_dry_sg_refusal(sg, ch):
         f"SG CH{ch}, the run's channel, has its output ON",
         f"SG CH{ch} output is ON ({what}). A DRY run sends nothing to the "
         f"generator, but the Trek can still be live. Switch CH{ch} OFF "
-        f"first (Signal Gen tab → Output).")
+        f"first: on the Signal Gen tab press Read Instrument, so CH{ch}'s "
+        f"Output button shows the state the generator is in, then press "
+        f"Output.")
 
 
 def sldea_alarm(app, show, title, text):
@@ -4739,6 +4749,10 @@ class InstrumentControlGUI:
         """
         reasons = []
         ask = job = None
+        # A sweep found writing the run's own channel already refuses the
+        # run; the DRY at-rest read below then has nothing to add and would
+        # only queue on the SG's lock behind the sweep's writes (#522).
+        chan_claimed = False
         if self._cam_worker_alive():
             kind, ch = self._cam_seq_kind, self._cam_seq_ch
             if not self.cam_seq_running:
@@ -4749,6 +4763,7 @@ class InstrumentControlGUI:
                     "signal-generator write already under way). That "
                     "usually takes a moment."))
             elif kind == 'sweep' and ch == sgch:
+                chan_claimed = True
                 reasons.append((
                     f"a stepped sweep is writing SG CH{ch}, the run's "
                     f"channel",
@@ -4836,6 +4851,7 @@ class InstrumentControlGUI:
         # after its output-off.
         sweep_ch = getattr(self, '_sg_sweep_ch', None)
         if sweep_ch is not None and sweep_ch == sgch:
+            chan_claimed = True
             if self.sg_sweeping:
                 reasons.append((
                     f"the Signal Gen tab's sweep is stepping SG CH{sgch}, "
@@ -4863,9 +4879,22 @@ class InstrumentControlGUI:
         # LIVE run: an Output ON landing after the read would switch the
         # channel on behind the check, and the read would only queue
         # behind it on the SG's lock. With no SG there is nothing to read,
-        # and sldea_run's start line says "SG not checked".
+        # and sldea_run's start line says "SG not checked" -- unless a
+        # connect is in flight: the SG's Reconnect drops its handle while
+        # it works (and the startup auto-connect has none yet), so "not
+        # connected" would be a guess, and a channel left ON stays ON
+        # through a reconnect.
         sg = getattr(self, 'sg', None)
-        if 'sg-io' in self._bg_busy and (not dry or sg is not None):
+        if dry and sg is None and 'connect' in self._bg_busy:
+            reasons.append((
+                "an instrument connect is in flight, so the SG cannot be "
+                "checked",
+                "An instrument connect (a Reconnect, or the connect at "
+                "start-up) is still running. It may be connecting the "
+                "signal generator, and until it finishes this DRY run "
+                "cannot check that its channel's output is OFF. It "
+                "finishes by itself, usually within seconds."))
+        elif 'sg-io' in self._bg_busy and (not dry or sg is not None):
             reasons.append((
                 "a Signal Gen tab command is still being sent",
                 "A command from the Signal Gen tab (Apply, Output, Fire or "
@@ -4876,7 +4905,7 @@ class InstrumentControlGUI:
                    "A write that landed after this run had set up its "
                    "channel could change the drive under it.")
                 + " It finishes by itself, usually within seconds."))
-        elif dry and sg is not None:
+        elif dry and sg is not None and not chan_claimed:
             refusal = sldea_dry_sg_refusal(sg, sgch)
             if refusal is not None:
                 reasons.append(refusal)

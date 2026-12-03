@@ -239,8 +239,11 @@ class _FakeSG:
     def set_offset(self, channel, offset_v):
         self.writes.append(('set_offset', channel, offset_v))
 
+    def _drain(self):               # a DRY run's at-rest read (#522)
+        pass
+
     def get_output_dict(self, channel, check_echo=False):
-        return {'state': False}     # a DRY run's at-rest read (#522)
+        return {'state': False}
 
 
 class _MB:

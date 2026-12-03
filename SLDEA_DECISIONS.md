@@ -9722,13 +9722,25 @@ nothing to the SG)".
   run's channel: `C<n>:OUTP?`, then `C<n>:BSWV?` only when the output is
   ON, to name what it is putting out. These are the two queries
   `_sg_fetch_channel` sends at every connect and Read Instrument; no new
-  SCPI string. Both reads are echo-checked (`check_echo=True`, the #65
-  sweep's guard, so a reply left over from a timed-out query cannot read
-  as this channel's OFF) and made under the SG's I/O lock.
+  SCPI string. Under one hold of the SG's I/O lock the input buffer is
+  drained first (`_drain`, a read, as the #65 sweep does before its
+  read-backs), then both reads are echo-checked (`check_echo=True`). The
+  echo check stops a reply to another query passing as this one's; the
+  drain discards a late reply to an identical `C<n>:OUTP?` (Continuous
+  Logging, a Read Instrument, or this gate's own first call), which the
+  echo check cannot tell apart. Without it, a session left one reply
+  behind by a timed-out query passed the commit check with the first
+  call's OFF on a channel switched ON during the dialogs (adversarial
+  review of #522).
 - An output that reads ON refuses the run: "SG CH1 output is ON (DC,
   offset 0.5 V). A DRY run sends nothing to the generator, but the Trek
-  can still be live. Switch CH1 OFF first." A read that fails refuses it
-  too, because an output that cannot be read is not known to be OFF.
+  can still be live. Switch CH1 OFF first: on the Signal Gen tab press
+  Read Instrument, so CH1's Output button shows the state the generator
+  is in, then press Output." Read Instrument comes first
+  because the Output button flips the state the tab last saw, which for a
+  channel switched on at the front panel is OFF, so it would offer ON. A
+  read that fails refuses the run too, because an output that cannot be
+  read is not known to be OFF.
 - `_sldea_start_conflicts` makes the check for a DRY run with the SG
   connected, so both gate calls do: the one at the top, before any
   question, and the commit re-check, which asks nothing. A channel
@@ -9741,6 +9753,13 @@ nothing to the SG)".
 - With no SG connected nothing is read and the run starts. Its start
   line in run.log ends `[SG not checked: not connected]`; a checked run's
   ends `[SG CH<n> checked: output OFF]`. LIVE runs are unchanged.
+- With no SG handle while an instrument connect is in flight
+  (`connect`), the DRY run is held off instead: the SG's Reconnect drops
+  its handle while it works, and a channel left ON stays ON through it,
+  so "not connected" would be a guess.
+- A sweep already refusing the run on its own channel (the Webcam tab's
+  or the Signal Gen tab's) skips the read: it would only queue behind the
+  sweep's writes and add a second reason.
 - The checkbox says only what the software controls: `DRY RUN (sends
   nothing to the SG)`. The software cannot switch the Trek's HV off.
 
@@ -9751,9 +9770,25 @@ file a run as dry that is not.
 
 **Cost.** The reads run on the Tk thread: the gate is synchronous, and
 nothing between the commit check and the run's claim may yield to Tk.
-How long the two reads take on the bench is not measured. A generator
-that does not answer holds the window for up to the driver's timeout
-(`BK4055B.TIMEOUT_MS`, 5 s) at the first gate call, then refuses.
+How long they take on the bench is not measured; the drain alone waits
+its 60 ms read timeout on an empty buffer, at each gate call. Against a
+generator that does not answer, the window is held first for the wait
+for the lock (another thread, such as Continuous Logging, may be in its
+own query on the same dead link: up to the driver's timeout,
+`BK4055B.TIMEOUT_MS`, 5 s), then for this gate's own `OUTP?` timeout
+(5 s), and the run is refused. A link that dies while the start dialogs
+are open costs the same again at the commit re-check. tk_stall logs
+such freezes. No deadlock: no thread holds the SG's lock while it waits
+on Tk.
+
+**Left as is (review of #522).**
+
+- Only the run's own channel is read, as the issue asks. A run whose SG
+  CH box names CH2 while the Trek is wired to CH1 is not caught.
+- `get_output_dict` reads any echo-correct reply whose first word is not
+  `ON` as OFF. A reply that passes the echo check but carries no state
+  word is not a failure seen on this box, and catching it would mean
+  parsing the raw reply in the gate.
 
 **Not covered.**
 

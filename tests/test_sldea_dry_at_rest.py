@@ -9,7 +9,8 @@ a level kept driving the Trek through a run whose records said dry. What
 is pinned here:
 
 * With the SG connected, a DRY start reads the run's channel (OUTP?, and
-  BSWV? only when ON, both echo-checked, under the SG's I/O lock) and is
+  BSWV? only when ON, after a drain, both echo-checked, under one hold of
+  the SG's I/O lock) and is
   refused when its output is ON, at the first gate call and again at the
   commit re-check. A read that fails refuses too.
 * An OFF channel starts, and the start line says it was checked. With no
@@ -79,6 +80,10 @@ class _ReadSG:
             raise value
         return value
 
+    def _drain(self):
+        self.calls.append(('drain', None))
+        self.lock_free.append(self._other_thread_can_lock())
+
     def get_output_dict(self, channel, check_echo=False):
         self.calls.append(('ch', channel))
         return self._answer('OUTP?', self.outp, check_echo)
@@ -94,7 +99,8 @@ class _ReadSG:
 def test_an_off_channel_is_clear_and_reads_only_its_output():
     sg = _ReadSG()
     assert gui.sldea_dry_sg_refusal(sg, 1) is None
-    assert sg.calls == [('ch', 1), ('OUTP?', True)], sg.calls
+    assert sg.calls == [('drain', None), ('ch', 1), ('OUTP?', True)], \
+        sg.calls
 
 
 def test_an_on_channel_is_refused_with_its_wave_and_offset():
@@ -104,16 +110,18 @@ def test_an_on_channel_is_refused_with_its_wave_and_offset():
     assert full.startswith("SG CH2 output is ON (DC, offset 0.5 V)."), full
     assert "A DRY run sends nothing to the generator, but the Trek can " \
            "still be live. Switch CH2 OFF first" in full, full
-    assert sg.calls == [('ch', 2), ('OUTP?', True), ('BSWV?', True)], \
-        sg.calls
+    assert sg.calls == [('drain', None), ('ch', 2), ('OUTP?', True),
+                        ('BSWV?', True)], sg.calls
+    assert "press Read Instrument" in full and "then press Output" in full, \
+        full
 
 
-def test_both_reads_hold_the_sgs_io_lock():
-    """No other thread's query can land between OUTP? and BSWV? (or take
-    a reply meant for them)."""
+def test_the_drain_and_both_reads_hold_the_sgs_io_lock():
+    """No other thread's query can land between the drain, OUTP? and
+    BSWV? (or take a reply meant for them)."""
     sg = _ReadSG(outp={'state': True})
     gui.sldea_dry_sg_refusal(sg, 1)
-    assert sg.lock_free == [False, False], sg.lock_free
+    assert sg.lock_free == [False, False, False], sg.lock_free
 
 
 def test_an_on_channel_whose_wave_cannot_be_read_is_still_refused():
@@ -129,7 +137,7 @@ def test_an_output_that_cannot_be_read_refuses_the_run():
                 OSError(19, 'No such device')):
         sg = _ReadSG(outp=err)
         short, full = gui.sldea_dry_sg_refusal(sg, 1)
-        assert 'did not answer' in short, short
+        assert 'could not be read' in short, short
         assert 'not known to be OFF' in full, full
         assert type(err).__name__ in full, full
         assert [c for c in sg.calls if c[0] == 'BSWV?'] == [], sg.calls
@@ -141,26 +149,102 @@ def test_a_long_error_is_cut_short():
     assert 'x' * 200 not in full and '...' in full, full
 
 
+class _Box:
+    """The generator's side: what each query answers right now."""
+
+    def __init__(self, on=False):
+        self.on = on
+
+    def answer(self, cmd):
+        if cmd.endswith(':OUTP?'):
+            ch = cmd[1]
+            return (f"C{ch}:OUTP {'ON' if self.on else 'OFF'},LOAD,HZ,"
+                    f"PLRT,NOR")
+        if cmd.endswith(':BSWV?'):
+            return f"C{cmd[1]}:BSWV WVTP,DC,OFST,0.5V"
+        raise AssertionError(f"unexpected query {cmd!r}")
+
+
+class _QueueInst:
+    """A pyvisa session stand-in with a reply queue: query() writes, the
+    box queues its answer, and read() takes the OLDEST pending reply, so a
+    reply left by a timed-out query makes every later query one behind,
+    as on a USBTMC session. read() on an empty queue times out."""
+
+    def __init__(self, box, stale=()):
+        self.box = box
+        self.pending = list(stale)
+        self.timeout = 5000
+        self.queries = []
+
+    def write(self, cmd):
+        self.queries.append(cmd)
+        self.pending.append(self.box.answer(cmd))
+
+    def read(self):
+        if not self.pending:
+            raise TimeoutError('VI_ERROR_TMO (fake)')
+        return self.pending.pop(0)
+
+    def query(self, cmd):
+        self.write(cmd)
+        return self.read()
+
+
+def _driver(box, stale=()):
+    """The real BK4055B (ask, _drain, the parse and the echo check) on a
+    _QueueInst; only __init__'s open is skipped."""
+    sg = instruments.BK4055B.__new__(instruments.BK4055B)
+    sg.inst = _QueueInst(box, stale)
+    return sg
+
+
 def test_the_real_driver_parse_decides_on_and_off():
-    """BK4055B's own parse and echo check behind the gate, with `ask`
-    answering as the instrument's echo does ('C1:OUTP ON,LOAD,HZ,...',
-    instruments.BK4055B.get_output_dict). A reply left over from another
-    query refuses rather than reading as OFF."""
-    def driver(replies):
-        sg = instruments.BK4055B.__new__(instruments.BK4055B)
-        sg.ask = lambda cmd: replies[cmd]
-        return sg
-    off = driver({'C1:OUTP?': 'C1:OUTP OFF,LOAD,HZ,PLRT,NOR'})
+    """BK4055B's own parse and echo check behind the gate, on replies in
+    the instrument's echo form ('C1:OUTP ON,LOAD,HZ,PLRT,NOR',
+    instruments.BK4055B.get_output_dict). The queries sent are the two
+    _sg_fetch_channel sends, and nothing else."""
+    off = _driver(_Box(on=False))
     assert gui.sldea_dry_sg_refusal(off, 1) is None
-    on = driver({'C1:OUTP?': 'C1:OUTP ON,LOAD,HZ,PLRT,NOR',
-                 'C1:BSWV?': 'C1:BSWV WVTP,DC,OFST,0.5V'})
+    assert off.inst.queries == ['C1:OUTP?'], off.inst.queries
+    on = _driver(_Box(on=True))
     _short, full = gui.sldea_dry_sg_refusal(on, 1)
     assert "SG CH1 output is ON (DC, offset 0.5 V)" in full, full
-    stale = driver({'C1:OUTP?': 'C1:BSWV WVTP,DC,OFST,0.5V'})
-    short, _full = gui.sldea_dry_sg_refusal(stale, 1)
-    assert 'did not answer' in short, short
-    other = driver({'C1:OUTP?': 'C2:OUTP OFF,LOAD,HZ,PLRT,NOR'})
-    assert gui.sldea_dry_sg_refusal(other, 1) is not None
+    assert on.inst.queries == ['C1:OUTP?', 'C1:BSWV?'], on.inst.queries
+    assert gui.sldea_dry_sg_refusal(_driver(_Box(on=True)), 2) is not None
+
+
+def test_a_late_reply_to_an_identical_query_cannot_pass_as_off():
+    """Review of #522: the echo check cannot tell a late reply to another
+    C1:OUTP? (Continuous Logging, a Read Instrument, or this gate's first
+    call) from this one's. Left in the queue, a stale OFF passed the
+    commit check on a channel switched ON during the dialogs. The drain
+    under the same lock hold discards it first."""
+    stale_off = 'C1:OUTP OFF,LOAD,HZ,PLRT,NOR'
+    sg = _driver(_Box(on=True), stale=[stale_off])
+    short, full = gui.sldea_dry_sg_refusal(sg, 1)
+    assert 'ON' in short, short
+    assert "SG CH1 output is ON (DC, offset 0.5 V)" in full, full
+    assert sg.inst.pending == [], sg.inst.pending
+    # a stale reply to ANOTHER query is drained too, so this one's own
+    # answer is what gets parsed
+    sg = _driver(_Box(on=False), stale=['C1:BSWV WVTP,DC,OFST,0.5V'])
+    assert gui.sldea_dry_sg_refusal(sg, 1) is None
+
+
+def test_a_reply_for_another_query_refuses_rather_than_reads_off():
+    """With nothing to drain, a reply that is not this query's own (the
+    one-behind case the drain cannot reach: it arrives after the drain)
+    fails the echo check and refuses."""
+    class _LateInst(_QueueInst):
+        def query(self, cmd):
+            self.queries.append(cmd)
+            return 'C1:BSWV WVTP,DC,OFST,0.5V'
+    sg = instruments.BK4055B.__new__(instruments.BK4055B)
+    sg.inst = _LateInst(_Box())
+    short, full = gui.sldea_dry_sg_refusal(sg, 1)
+    assert 'could not be read' in short, short
+    assert 'not its own' in full, full
 
 
 # --------------------------------------------------------------------------
@@ -247,6 +331,45 @@ def test_a_live_run_reads_nothing_new_and_logs_no_sg_note():
         assert app.sg.reads == [], app.sg.reads
         [start] = [l for l in app.lines if l.startswith('LIVE HV start')]
         assert 'SG CH' not in start and 'not checked' not in start, start
+
+
+def test_a_connect_in_flight_holds_off_a_dry_run_with_no_sg():
+    """The SG's Reconnect drops its handle while it works, and a channel
+    left ON stays ON through it, so "not connected" would be a guess."""
+    mb = _MB()
+    with _tempfile.TemporaryDirectory() as tmp, _patched(mb):
+        app = _App(tmp, dry=True, sgch=1)
+        app.sg = None
+        app._bg_busy.add('connect')
+        app.sldea_run()
+        _assert_refused(app, mb)
+        assert 'connect' in mb.message(BUSY), mb.message(BUSY)
+    # with the SG connected, a connect in flight is someone else's
+    mb = _MB()
+    with _tempfile.TemporaryDirectory() as tmp, _patched(mb):
+        app = _App(tmp, dry=True, sgch=1)
+        app._bg_busy.add('connect')
+        app.sldea_run()
+        assert app.worker_done.wait(5) and mb.calls == [], mb.calls
+
+
+def test_a_sweep_on_the_runs_channel_refuses_without_a_read():
+    """A sweep writing the run's channel already refuses the run; the read
+    would only queue behind its writes and add a second reason."""
+    app = _App('.', dry=True, sgch=1)
+    app._sg_sweep_ch, app.sg_sweeping = 1, True
+    app.sg.outp_on[1] = True
+    reasons, _ask, _job = app._sldea_start_conflicts(1, True)
+    assert len(reasons) == 1 and "Signal Gen tab's sweep" in reasons[0][0], \
+        reasons
+    assert app.sg.reads == [], app.sg.reads
+    # the other channel's sweep does not stand in for the check
+    app = _App('.', dry=True, sgch=2)
+    app._sg_sweep_ch, app.sg_sweeping = 1, True
+    app.sg.outp_on[2] = True
+    reasons, _ask, _job = app._sldea_start_conflicts(2, True)
+    assert any('SG CH2' in s and 'ON' in s for s, _ in reasons), reasons
+    assert app.sg.reads == [('OUTP?', 2), ('BSWV?', 2)], app.sg.reads
 
 
 def test_the_conflicts_name_the_on_channel_beside_other_reasons():

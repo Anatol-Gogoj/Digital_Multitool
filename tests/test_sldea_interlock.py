@@ -142,6 +142,9 @@ class _FakeSG:
     def burst_trigger(self, channel):
         self._rec('burst_trigger', channel)
 
+    def _drain(self):
+        pass
+
     def get_output_dict(self, channel, check_echo=False):
         self.reads.append(('OUTP?', channel))
         return {'state': bool(self.outp_on.get(channel)), 'load': 'HZ',

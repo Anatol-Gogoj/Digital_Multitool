@@ -6,14 +6,21 @@ Wire ONE BK4055B output to ONE TekMSO24 input with a BNC, then run this. It
 drives a sequence of waveforms on the sig gen and auto-verifies frequency,
 amplitude and DC offset on the scope, printing PASS/FAIL for each.
 
-    .venv/bin/python test_siggen_scope.py                 # sg CH1 -> scope CH1
-    .venv/bin/python test_siggen_scope.py --sg 2 --scope 1
-    .venv/bin/python test_siggen_scope.py --list          # just print the plan
+    .venv/bin/python bench/test_siggen_scope.py --sg 2 --scope 1
+    .venv/bin/python bench/test_siggen_scope.py --list    # just print the plan
 
-The sig gen output LOAD is set to High-Z to match the scope's 1 MOhm input, so
-the set Vpp equals what the scope sees. Requires the instruments to be powered
-and enumerated (same as instruments.py). The sig gen output is turned OFF when
-the run finishes.
+HV WARNING (#525): on the SLDEA bench SG CH1 feeds the Trek, where 1 V at
+the SG is 1 kV at the fixture, and this plan reaches 1.5 V peak. Move the
+BNC off the Trek control input first, or switch the Trek HV off at its
+front panel. --sg has no default; the script shows the channel and the
+plan's peak volts and waits for a typed "yes" before it sends anything to
+the SG, and on every exit after that (pass, failure, error, Ctrl+C) it
+sets the channel's offset to 0 V and switches its output OFF.
+
+The SG resource is --resource, else the SCPI_SG_LAN environment variable,
+else USB discovery. The sig gen output LOAD is set to High-Z to match the
+scope's 1 MOhm input, so the set Vpp equals what the scope sees. Requires
+the instruments to be powered and enumerated (same as instruments.py).
 """
 # Runnable from anywhere: put the repo root (one level up) on sys.path
 # so the app modules import when this file is executed directly.
@@ -21,11 +28,14 @@ import os as _os
 import sys as _sys
 _sys.path.insert(0, _os.path.dirname(_os.path.dirname(
     _os.path.abspath(__file__))))
+# The shared HV guard lives beside this script.
+_sys.path.insert(1, _os.path.dirname(_os.path.abspath(__file__)))
 import sys
 import time
 import argparse
 
 from instruments import BK4055B, TekMSO24
+import sg_bench_guard as guard
 
 # (label, waveform, freq_hz | None, amp_vpp, offset_v)
 TESTS = [
@@ -115,47 +125,70 @@ def run_case(sg, scope, sg_ch, scope_ch, label, wave, freq, amp, offset):
     return ok
 
 
-def main():
+def plan_peak():
+    """Highest |V| this plan puts on the SG output (Vpp/2 + |offset|)."""
+    return guard.peak_volts((amp, offset) for _l, _w, _f, amp, offset in TESTS)
+
+
+def main(argv=None):
     ap = argparse.ArgumentParser(description="Sig gen -> scope self-test")
-    ap.add_argument('--sg', type=int, default=1, choices=(1, 2),
-                    help="BK4055B output channel that is wired (default 1)")
+    guard.add_sg_arguments(ap, "that is wired to the scope")
     ap.add_argument('--scope', type=int, default=1,
                     help="TekMSO24 input channel that is wired (default 1)")
     ap.add_argument('--list', action='store_true',
                     help="print the test plan and exit (no hardware)")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     if args.list:
-        print(f"Plan ({len(TESTS)} cases), sig gen CH{args.sg} -> scope CH{args.scope}:")
+        sg_txt = f"CH{args.sg}" if args.sg else "CH<--sg>"
+        print(f"Plan ({len(TESTS)} cases), sig gen {sg_txt} -> scope "
+              f"CH{args.scope}, up to {plan_peak():.2f} V peak:")
         for label, wave, freq, amp, offset in TESTS:
             print(f"  - {label:<26} {wave} freq={_fmt_hz(freq)} "
                   f"amp={amp} Vpp offset={offset} V")
         return 0
+    guard.require_sg(ap, args)
+    resource, source = guard.resolve_resource(args.resource)
 
-    print("Connecting...")
-    sg = BK4055B()
-    scope = TekMSO24()
-    print(f"  sig gen: {sg.idn}")
-    print(f"  scope:   {scope.idn}")
-    print(f"=== sig gen CH{args.sg} -> scope CH{args.scope} "
-          f"(connect the BNC now if you haven't) ===")
-
-    # Match the scope's 1 MOhm input so set Vpp == observed Vpp.
-    sg.set_load_polarity(args.sg, load='HZ', polarity='NOR')
-    scope.set_channel_enable(args.scope, True)
-
+    print(f"Connecting (SG via {source})...")
+    sg = BK4055B(resource=resource)
+    scope = None
+    armed = False      # True from just before the first write to the SG
+    zeroed = True
     passed = 0
+    rc = None
     try:
+        scope = TekMSO24()
+        print(f"  sig gen: {sg.idn}")
+        print(f"  scope:   {scope.idn}")
+        if not guard.confirm(
+                args.sg, f"this self-test switches the output ON, wired to "
+                         f"scope CH{args.scope}.", peak_v=plan_peak()):
+            return guard.EXIT_NOT_CONFIRMED
+        armed = True
+        # A known start: nothing on until the first case asks for it.
+        sg.set_output(args.sg, False)
+        # Match the scope's 1 MOhm input so set Vpp == observed Vpp.
+        sg.set_load_polarity(args.sg, load='HZ', polarity='NOR')
+        scope.set_channel_enable(args.scope, True)
         for label, wave, freq, amp, offset in TESTS:
             if run_case(sg, scope, args.sg, args.scope, label, wave, freq, amp, offset):
                 passed += 1
+    except KeyboardInterrupt:
+        print("\nStopped by Ctrl+C."
+              + ("" if armed else " Nothing was sent to the SG."))
+        rc = guard.EXIT_CTRL_C
     finally:
-        sg.set_output(args.sg, False)
+        if armed:
+            zeroed = guard.safe_stop(sg, args.sg)
         sg.close()
-        scope.close()
+        if scope is not None:
+            scope.close()
 
-    print(f"\n{passed}/{len(TESTS)} passed.")
-    return 0 if passed == len(TESTS) else 1
+    if rc is None:
+        print(f"\n{passed}/{len(TESTS)} passed.")
+        rc = 0 if passed == len(TESTS) else 1
+    return rc if zeroed else guard.EXIT_NOT_ZEROED
 
 
 if __name__ == '__main__':

@@ -41,7 +41,8 @@ Safety statements that already exist in the repo (quoted, nothing added):
 - BENCH_TEST.md, section O: "Only for someone trained and authorized on that rig." and "closing
   the app is only a best-effort stop." Section M: "A dry run never commands the signal
   generator, and with the generator connected it refuses to start while its channel's output is
-  ON (#522), so the app puts no control voltage into the Trek. Leave the HV off." Section R: "Keep
+  ON (#522). It cannot see a channel switched on after it starts, or any channel with no generator
+  connected. Leave the HV off." Section R: "Keep
   the Trek's HV output OFF for this whole section."
 - CLAUDE.md: "Closing the app does not switch off the BK 9174B output". The manual: "A live run
   drives real HV up to 10 kV through the Trek." RUN_SHEET.md: "Bench - HV (authorized operator)".

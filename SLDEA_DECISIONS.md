@@ -9732,6 +9732,14 @@ nothing to the SG)".
   behind by a timed-out query passed the commit check with the first
   call's OFF on a channel switched ON during the dialogs (adversarial
   review of #522).
+- **The drain is bench-unverified on the 4055B.** BENCH_TEST section T
+  says of the #65 sweep's drain: "the 4055B never has, and over USB it
+  has wedged on unusual traffic before". Until section T step 3 passes,
+  this check carries the same risk at every DRY start with the generator
+  connected. A wedged box refuses the start (the read fails), and then
+  needs a front-panel power cycle; a channel that was ON stays ON until
+  then. Kept rather than dropped, because without it the stale-OFF hole
+  above is open.
 - An output that reads ON refuses the run: "SG CH1 output is ON (DC,
   offset 0.5 V). A DRY run sends nothing to the generator, but the Trek
   can still be live. Switch CH1 OFF first: on the Signal Gen tab press
@@ -9796,5 +9804,8 @@ on Tk.
   LIVE channel lock (`_sg_live_locked`) does not cover a DRY run's
   channel, and only the #65 sweep reads `_sldea_dry_ch`. The front panel
   is outside the software altogether.
-- Bench verification (#369): with Trek HV off, leave CH1 ON at 0.5 V and
-  press ▶ Run in DRY; the start is refused and names CH1.
+- Bench verification (#369), after section T step 3 has passed (the
+  drain): with Trek HV off, leave CH1 ON at 0.5 V and press ▶ Run in
+  DRY; the start is refused and names CH1. Then switch CH1 OFF and press
+  ▶ Run again; the run starts and run.log's start line ends
+  `[SG CH1 checked: output OFF]`.

@@ -134,8 +134,9 @@ Launch: `.venv/bin/python gui.py`
 
 > **No high voltage is involved in this section.** A dry run never
 > commands the signal generator, and with the generator connected it
-> refuses to start while its channel's output is ON (#522), so the app
-> puts no control voltage into the Trek. Leave the HV off. This is the only thing gating whether
+> refuses to start while its channel's output is ON (#522). It cannot see
+> a channel switched on after it starts, or any channel with no generator
+> connected. Leave the HV off. This is the only thing gating whether
 > `telemetry.csv` can be trusted, and it needs no HV training to run.
 
 **Setup:** the **Linux** bench PC (instrument control does not work on

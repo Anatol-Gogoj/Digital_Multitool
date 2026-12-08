@@ -275,8 +275,10 @@ def sg_levels_text(levels):
     """{'wave', 'amp', 'offset', 'stdev', 'mean', 'load', 'polarity'} ->
     'SINE, 2 Vpp, offset 0 V; load High-Z, polarity NOR' (only the levels
     that waveform uses; load and polarity when known)."""
-    wave = levels.get('wave') or '?'
-    if wave == 'DC':
+    wave = levels.get('wave')
+    if wave is None:
+        text = "levels not read"
+    elif wave == 'DC':
         text = f"DC, offset {_volts_text(levels.get('offset'))} V"
     elif wave == 'NOISE':
         text = (f"NOISE, stdev {_volts_text(levels.get('stdev'))} V, "
@@ -294,11 +296,11 @@ def sg_levels_text(levels):
 
 def sg_levels_from_read(bswv, outp):
     """The generator's own read of a channel (BK4055B.get_basic_wave_dict
-    and get_output_dict) as sg_levels_text's dict; None with no BSWV
-    read."""
-    if not bswv:
+    and get_output_dict) as sg_levels_text's dict ('wave' None when BSWV?
+    was not read); None with neither read."""
+    if not bswv and not outp:
         return None
-    outp = outp or {}
+    bswv, outp = bswv or {}, outp or {}
     return {'wave': bswv.get('WVTP'), 'amp': bswv.get('AMP'),
             'offset': bswv.get('OFST'), 'stdev': bswv.get('STDEV'),
             'mean': bswv.get('MEAN'), 'load': outp.get('load'),
@@ -392,15 +394,18 @@ def loaded_status(head, parts):
     """Status-bar text after a preset or profile load: `head`, then what
     happened to each part ('LCR sent', 'SG CH1 skipped (...)')."""
     parts = [p for p in parts if p]
-    return f"{head}. {', '.join(parts)}" if parts else \
-        f"{head}. Nothing in it to send"
+    return f"{head}: {', '.join(parts)}" if parts else \
+        f"{head}: nothing in it to send"
 
 
-def lcr_bias_load_text(bias_v):
+def lcr_bias_load_text(bias_v, connected=True):
     """The default-No question for a bench profile that would switch the
-    LCR meter's DC bias ON."""
+    LCR meter's DC bias ON: at once with the meter `connected`, else at
+    its next Apply."""
+    when = ("as soon as it loads" if connected else
+            "at the LCR tab's next Apply (the meter is not connected now)")
     return (f"This bench profile switches the LCR meter's DC bias ON at "
-            f"{_volts_text(bias_v)} V as soon as it loads.\n\n"
+            f"{_volts_text(bias_v)} V {when}.\n\n"
             f"Turn the bias ON?\n"
             f"No loads everything else with the bias OFF.")
 
@@ -1585,8 +1590,8 @@ class InstrumentControlGUI:
         (its questions or applies), so two loads never mix the bench."""
         if getattr(self, '_sg_loading', False):
             if done is not None:
-                done(["not loaded: another preset or profile is still "
-                      "loading, load again"])
+                done(["not loaded (another preset or profile is still "
+                      "loading, load again)"])
             return
         parts = []
         lcr = p.get('lcr') or {}
@@ -1604,19 +1609,21 @@ class InstrumentControlGUI:
             # Apply below sends the bias state, so a profile saved with the
             # bias ON would switch it ON at load: ask first, default No,
             # and No loads the rest with the bias OFF (#524). With no LCR
-            # connected nothing is sent; the tick waits for Apply.
+            # connected the tick would switch it ON at the next Apply, made
+            # perhaps only to change the frequency, so that asks too.
             bias_on = bool(lcr.get('bias_on'))
             bias_note = ''
-            if bias_on and self.lcr and not messagebox.askyesno(
+            if bias_on and not messagebox.askyesno(
                     LCR_BIAS_LOAD_Q,
-                    lcr_bias_load_text(self.lcr_bias_volt.get()),
+                    lcr_bias_load_text(self.lcr_bias_volt.get(),
+                                       connected=bool(self.lcr)),
                     default='no'):
                 bias_on = False
                 bias_note = ' with the bias OFF (you said No)'
             self.lcr_bias_on.set(bias_on)
             self.lcr_autorange.set(bool(lcr.get('autorange', True)))
             if not self.lcr:
-                parts.append("LCR fields only (not connected)")
+                parts.append(f"LCR fields only (not connected){bias_note}")
         scope = p.get('scope') or {}
         chans = scope.get('channels') or {}
         for ch in range(1, 5):
@@ -1641,28 +1648,53 @@ class InstrumentControlGUI:
         # in the background under its own busy key. A LIVE SLDEA run holds
         # back what it relies on: the SG channel driving the Trek, and the
         # scope's monitor channels, timebase and trigger.
+        # Each apply refuses while another command holds its busy key (an
+        # LCR continuous-read tick, a sweep) and stops on a bad field with
+        # its own box; it holds the key from the moment its write starts,
+        # so that is what says it was sent.
+        busy = getattr(self, '_bg_busy', set())
+        started = set()
         if self.lcr and lcr:
-            # Apply refuses while another LCR command holds its key (a
-            # continuous-read tick, a sweep) and stops on a bad field with
-            # its own box; it holds the key from the moment its write
-            # starts, so that is what says it was sent.
-            busy = getattr(self, '_bg_busy', set())
             if 'lcr-io' in busy:
                 parts.append("LCR not sent (another LCR command was "
                              "running, load again)")
             else:
                 self.apply_lcr_config()
-                parts.append(f"LCR sent{bias_note}" if 'lcr-io' in busy
-                             else "LCR not sent (see its message)")
-        if self.scope and scope:
-            self.apply_all_scope_config()
-        if scope:
-            parts.append("scope sent" if self.scope
-                         else "scope fields only (not connected)")
+                if 'lcr-io' in busy:
+                    started.add('lcr-io')
+                    parts.append(f"LCR sent{bias_note}")
+                else:
+                    parts.append("LCR not sent (see its message)")
+        if scope and not self.scope:
+            parts.append("scope fields only (not connected)")
+        elif scope:
+            if 'scope-io' in busy:
+                parts.append("scope not sent (another scope command was "
+                             "running, load again)")
+            else:
+                self.apply_all_scope_config()
+                if 'scope-io' in busy:
+                    started.add('scope-io')
+                    parts.append(
+                        "scope sent, except what the LIVE run holds"
+                        if getattr(self, '_sldea_scope_chs', None)
+                        else "scope sent")
+                else:
+                    parts.append("scope not sent (see its message)")
 
-        def sg_done(report):
-            if done is not None:
-                done(parts + ([sg_load_report(report)] if report else []))
+        def report(extra, tries=0):
+            # The LCR and scope applies put up their own status line when
+            # their write ends; this summary goes up after them, so what
+            # was skipped is not lost (it waits 10 s at most).
+            if done is None:
+                return
+            if started & getattr(self, '_bg_busy', set()) and tries < 100:
+                self.root.after(100, lambda: report(extra, tries + 1))
+                return
+            done(parts + extra)
+
+        def sg_done(sg_report):
+            report([sg_load_report(sg_report)] if sg_report else [])
 
         if p.get('siggen'):
             self._sg_apply_state(p['siggen'], done=sg_done,
@@ -1700,7 +1732,7 @@ class InstrumentControlGUI:
         except Exception as e:
             messagebox.showerror("Load from File", str(e))
             return
-        head = f"Bench profile loaded from file: {os.path.basename(path)}"
+        head = f"Bench profile file {os.path.basename(path)}"
         self._apply_bench_profile(
             profile,
             done=lambda parts: self.status_bar.config(
@@ -1730,7 +1762,7 @@ class InstrumentControlGUI:
             except Exception as e:
                 messagebox.showerror("Load Bench Profile", str(e))
                 return
-            head = f"Bench profile '{name}' loaded"
+            head = f"Bench profile '{name}'"
             self._apply_bench_profile(
                 profile,
                 done=lambda parts: self.status_bar.config(
@@ -9826,12 +9858,28 @@ class InstrumentControlGUI:
                               "is writing it)")
 
         def step(idx=0):
+            # Never leave a load half-run with _sg_loading set: an error
+            # here ends the load (the channel says why) and frees the flag.
+            ch = wanted[idx][0] if idx < len(wanted) else None
+            try:
+                run_step(idx)
+            except Exception as e:
+                if ch is not None:
+                    report[ch] = f"not loaded (error: {e})"
+                if self._sg_loading:
+                    finish()
+
+        def run_step(idx):
             if idx >= len(wanted):
                 finish()
                 return
             ch, state = wanted[idx]
+            advanced = []
 
             def nxt():
+                if advanced:         # once per channel, whatever calls it
+                    return
+                advanced.append(True)
                 step(idx + 1)
 
             if self.sg is not sg:
@@ -9849,18 +9897,24 @@ class InstrumentControlGUI:
 
             def work():
                 """VISA half: (output ON?, OUTP? read, BSWV? read, error);
-                ON is None when it could not be read."""
-                try:
-                    outp = sg.get_output_dict(ch, check_echo=True)
-                    on = bool(outp.get('state'))
-                except Exception as e:
-                    return None, None, None, e
-                bswv = None
-                if on or button_on:
-                    try:   # only for the question's "Now" line
-                        bswv = sg.get_basic_wave_dict(ch, check_echo=True)
-                    except Exception:
-                        bswv = None
+                ON is None when it could not be read. Drained first and
+                read under the SG's I/O lock, like the sweep's read-back:
+                a reply left over from a query that timed out would
+                otherwise be taken as this channel's state."""
+                with _io_lock(sg):
+                    try:
+                        sg._drain()
+                        outp = sg.get_output_dict(ch, check_echo=True)
+                        on = bool(outp.get('state'))
+                    except Exception as e:
+                        return None, None, None, e
+                    bswv = None
+                    if on or button_on:
+                        try:   # only for the question's "Now" line
+                            bswv = sg.get_basic_wave_dict(
+                                ch, check_echo=True)
+                        except Exception:
+                            bswv = None
                 return on, outp, bswv, None
 
             def decided(result, error):
@@ -9909,6 +9963,8 @@ class InstrumentControlGUI:
                         report[ch] = (
                             "skipped (output state unreadable, you said No)"
                             if on is None else
+                            "skipped (Output button ON, you said No)"
+                            if on is False else
                             "skipped (output ON, you said No)")
                         return False
                     # The question took time: check again what was
@@ -9934,26 +9990,26 @@ class InstrumentControlGUI:
                 return True
 
             def send():
-                # apply_sg_channel calls _then at once when it refuses or
-                # rejects a field (with its own box), and later, from its
-                # finish, when its write was started.
-                returned = []
+                # apply_sg_channel says how it went only on the status bar:
+                # 'CH<n> configured...' once its write landed (read-back or
+                # not); a refusal, a rejected field or a write error leaves
+                # it alone and shows its own box. Clear it first, so an
+                # older 'configured' cannot count.
+                self.status_bar.config(text=f"Loading SG CH{ch}...")
 
                 def then():
-                    if not returned and report.get(ch) == "sent":
-                        report[ch] = "not sent (see its message)"
+                    text = str(self.status_bar.cget('text'))
+                    report[ch] = ("sent" if text.startswith(
+                        f"CH{ch} configured")
+                        else "not sent (see its message)")
                     nxt()
 
-                report[ch] = "sent"
                 try:
                     self.apply_sg_channel(ch, _then=then)
                 except Exception as e:     # e.g. a Load it cannot parse
-                    returned.append(True)
                     report[ch] = f"not sent (bad value: {e})"
                     messagebox.showerror("Load Error", f"SG CH{ch}: {e}")
                     nxt()
-                    return
-                returned.append(True)
 
             if not self._run_bg(work, decided, busy='sg-io'):
                 report[ch] = "not loaded (the SG was busy, load again)"
@@ -10048,7 +10104,7 @@ class InstrumentControlGUI:
             self._sg_apply_state(
                 record['channels'], source='preset',
                 done=lambda report: self.status_bar.config(
-                    text=loaded_status(f"Preset loaded: {name}",
+                    text=loaded_status(f"Preset '{name}'",
                                        [sg_load_report(report)])))
         except Exception as e:
             messagebox.showerror("Load Error", str(e))
@@ -10080,7 +10136,7 @@ class InstrumentControlGUI:
         except Exception as e:
             messagebox.showerror("Load from File", str(e))
             return
-        head = f"Preset loaded from file: {os.path.basename(path)}"
+        head = f"Preset file {os.path.basename(path)}"
         self._sg_apply_state(
             channels, source='preset',
             done=lambda report: self.status_bar.config(

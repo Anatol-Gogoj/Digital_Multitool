@@ -100,6 +100,14 @@ class _FakeLCR:
         return [c[1] for c in self.calls if c[0] == 'set_bias_enabled']
 
 
+class _StatusLabel(S._Label):
+    """The status bar, with cget('text') as Tk's has."""
+
+    def cget(self, key):
+        assert key == 'text', key
+        return self.text or ''
+
+
 class _AliveThread:
     def is_alive(self):
         return True
@@ -128,7 +136,7 @@ class _App:
         self.sg = S._FakeSG() if sg else None
         self.lcr = _FakeLCR() if lcr else None
         self.scope = None
-        self.status_bar = S._Label()
+        self.status_bar = _StatusLabel()
         self.sg_channel_widgets = {1: _channel_widgets(),
                                    2: _channel_widgets()}
         self._sldea_live_ch = None
@@ -275,7 +283,7 @@ def test_a_preset_into_ch1_on_asks_and_no_leaves_ch1_alone():
         assert (app.field(1, 'waveform'), app.field(1, 'offset')) == \
             ('SINE', '0'), app.sg_channel_widgets[1]
         assert app.status_bar.text == \
-            'Preset loaded: P. SG CH1 skipped (output ON, you said No)', \
+            "Preset 'P': SG CH1 skipped (output ON, you said No)", \
             app.status_bar.text
         assert not app._sg_loading and app._bg_busy == set()
 
@@ -290,7 +298,7 @@ def test_a_preset_into_ch1_on_with_yes_sends_it():
         # the output itself is never switched by a load
         assert not [w for w in app.sg.writes if w[0] == 'set_output'], \
             app.sg.writes
-        assert app.status_bar.text == 'Preset loaded: P. SG CH1 sent', \
+        assert app.status_bar.text == "Preset 'P': SG CH1 sent", \
             app.status_bar.text
 
 
@@ -303,7 +311,7 @@ def test_a_preset_into_ch1_off_loads_with_no_question():
         assert app.sent(1) == [{'WVTP': 'DC', 'OFST': 0.5}], app.sg.writes
         assert app.sent(2) == [CH2_SINE], app.sg.writes
         assert app.status_bar.text == \
-            'Preset loaded: P. SG CH1 sent, SG CH2 sent', \
+            "Preset 'P': SG CH1 sent, SG CH2 sent", \
             app.status_bar.text
 
 
@@ -316,7 +324,7 @@ def test_each_channel_is_read_then_written_before_the_next_is_read():
         ch1_write = tl.index(('set_basic_wave', 1,
                               {'WVTP': 'DC', 'OFST': 0.5}))
         ch2_read = tl.index(('outp', 2))
-        assert tl[:2] == [('outp', 1), ('read', 1)], tl
+        assert tl[:3] == [S.DRAIN, ('outp', 1), ('read', 1)], tl
         assert ch1_write < ch2_read, tl
         assert ('read', 2) not in tl[:tl.index(('set_basic_wave', 2,
                                                  CH2_SINE))], tl
@@ -421,7 +429,7 @@ def test_ch2_on_and_no_still_sends_ch1():
         assert app.sent(1) == [{'WVTP': 'DC', 'OFST': 0.5}], app.sg.writes
         assert app.sent(2) == [], app.sg.writes
         assert app.status_bar.text == (
-            'Preset loaded: P. SG CH1 sent, SG CH2 skipped (output ON, '
+            "Preset 'P': SG CH1 sent, SG CH2 skipped (output ON, "
             'you said No)'), app.status_bar.text
 
 
@@ -438,7 +446,7 @@ def test_a_live_owned_channel_is_not_read_filled_or_written():
             app.sg.writes
         assert app.field(1, 'waveform') == 'SINE', app.sg_channel_widgets
         assert app.status_bar.text == (
-            'Preset loaded: P. SG CH1 refused (a LIVE SLDEA run owns '
+            "Preset 'P': SG CH1 refused (a LIVE SLDEA run owns "
             'it), SG CH2 sent'), app.status_bar.text
 
 
@@ -512,8 +520,8 @@ def test_a_second_load_while_one_runs_is_refused_whole():
         assert got == [
             {1: 'not loaded (another load is still running)',
              2: 'not loaded (another load is still running)'},
-            ['not loaded: another preset or profile is still loading, '
-             'load again']], got
+            ['not loaded (another preset or profile is still loading, '
+             'load again)']], got
         assert app.sg.writes == [] and app.lcr.calls == [], app.sg.writes
         assert app.lcr_bias_on.get() is False
         assert not app._sg_loading
@@ -529,7 +537,7 @@ def test_a_busy_sg_loads_nothing():
         assert app.sg.timeline == [], app.sg.timeline
         assert app.field(1, 'waveform') == 'SINE', app.sg_channel_widgets
         assert app.status_bar.text == (
-            'Preset loaded: P. SG CH1 not loaded (the SG was busy, load '
+            "Preset 'P': SG CH1 not loaded (the SG was busy, load "
             'again), SG CH2 not loaded (the SG was busy, load again)'), \
             app.status_bar.text
         assert not app._sg_loading
@@ -560,7 +568,7 @@ def test_a_field_apply_rejects_is_not_reported_as_sent():
         assert [c[1] for c in mb.calls] == ['Configuration Error'], mb.calls
         assert app.sg.writes == [], app.sg.writes
         assert app.status_bar.text == \
-            'Preset loaded: P. SG CH1 not sent (see its message)', \
+            "Preset 'P': SG CH1 not sent (see its message)", \
             app.status_bar.text
 
 
@@ -587,7 +595,7 @@ def test_no_sg_fills_the_fields_only():
         assert (app.field(1, 'waveform'), app.field(1, 'offset')) == \
             ('DC', '0.5'), app.sg_channel_widgets[1]
         assert app.status_bar.text == \
-            'Preset loaded: P. SG CH1 fields only (SG not connected)', \
+            "Preset 'P': SG CH1 fields only (SG not connected)", \
             app.status_bar.text
 
 
@@ -602,7 +610,7 @@ def test_a_preset_file_into_ch1_on_asks_too():
             assert len(_questions(mb, LIVE_Q)) == 1, mb.calls
             assert app.sg.writes == [], app.sg.writes
             assert app.status_bar.text == (
-                'Preset loaded from file: p.json. SG CH1 skipped (output '
+                'Preset file p.json: SG CH1 skipped (output '
                 'ON, you said No)'), app.status_bar.text
     finally:
         _shutil.rmtree(tmp, ignore_errors=True)
@@ -622,7 +630,7 @@ def test_a_profile_into_ch1_on_asks_and_no_leaves_ch1_alone():
             mb.calls
         assert app.sg.writes == [], app.sg.writes
         assert app.status_bar.text == (
-            "Bench profile 'BENCH' loaded. SG CH1 skipped (output ON, "
+            "Bench profile 'BENCH': SG CH1 skipped (output ON, "
             "you said No)"), app.status_bar.text
 
 
@@ -634,7 +642,7 @@ def test_a_profile_into_ch1_off_loads_with_no_question():
         assert mb.calls == [], mb.calls
         assert app.sent(1) == [{'WVTP': 'DC', 'OFST': 0.5}], app.sg.writes
         assert app.status_bar.text == \
-            "Bench profile 'BENCH' loaded. SG CH1 sent", app.status_bar.text
+            "Bench profile 'BENCH': SG CH1 sent", app.status_bar.text
 
 
 def test_a_profile_file_into_ch1_on_asks_and_no_leaves_ch1_alone():
@@ -649,7 +657,7 @@ def test_a_profile_file_into_ch1_on_asks_and_no_leaves_ch1_alone():
             assert len(_questions(mb, LIVE_Q)) == 1, mb.calls
             assert app.sg.writes == [], app.sg.writes
             assert app.status_bar.text == (
-                'Bench profile loaded from file: bench.json. SG CH1 '
+                'Bench profile file bench.json: SG CH1 '
                 'skipped (output ON, you said No)'), app.status_bar.text
     finally:
         _shutil.rmtree(tmp, ignore_errors=True)
@@ -667,35 +675,28 @@ def test_a_profile_with_bias_on_asks_and_no_sends_bias_off():
         app = _App(lcr=True)
         app.lcr_bias_on.set(True)          # even one ticked before
         app.profile = _bias_profile()
-        app.load_bench_profile()
-        # with no SG part the summary is set at once; the LCR apply's own
-        # line replaces it when its write finishes
-        assert app.status_bar.text == (
-            "Bench profile 'BENCH' loaded. LCR sent with the bias OFF "
-            "(you said No)"), app.status_bar.text
-        app.root.run_pending()
+        _go(app, app.load_bench_profile)
         qs = _questions(mb, BIAS_Q)
         assert len(qs) == 1 and qs[0][3].get('default') == 'no', mb.calls
         assert 'DC bias ON at 1.5 V' in qs[0][2], qs[0][2]
         assert app.lcr.bias_sent() == [False], app.lcr.calls
         assert app.lcr_bias_on.get() is False
         assert app.lcr_bias_volt.get() == '1.5'   # the rest still loads
-        assert app.status_bar.text == \
-            'LCR configured: CPD, 1000.0 Hz, 1.0 V', app.status_bar.text
+        # the summary goes up after the LCR apply's own line, not before
+        assert app.status_bar.text == (
+            "Bench profile 'BENCH': LCR sent with the bias OFF "
+            "(you said No)"), app.status_bar.text
 
 
 def test_a_profile_with_bias_on_and_yes_sends_bias_on():
     with _patched(S._MB({BIAS_Q: True})) as mb:
         app = _App(lcr=True)
         app.profile = _bias_profile()
-        app.load_bench_profile()
-        assert app.status_bar.text == \
-            "Bench profile 'BENCH' loaded. LCR sent", app.status_bar.text
-        app.root.run_pending()
+        _go(app, app.load_bench_profile)
         assert len(_questions(mb, BIAS_Q)) == 1, mb.calls
         assert app.lcr.bias_sent() == [True], app.lcr.calls
-        assert app.status_bar.text.endswith('bias 1.5 V ON'), \
-            app.status_bar.text
+        assert app.status_bar.text == \
+            "Bench profile 'BENCH': LCR sent", app.status_bar.text
 
 
 def test_a_profile_with_bias_off_asks_nothing():
@@ -707,16 +708,24 @@ def test_a_profile_with_bias_off_asks_nothing():
         assert app.lcr.bias_sent() == [False], app.lcr.calls
 
 
-def test_a_profile_with_bias_on_and_no_lcr_asks_and_sends_nothing():
-    with _patched(S._MB()) as mb:
+def test_a_profile_with_bias_on_and_no_lcr_asks_too():
+    """With no meter the tick would switch the bias ON at the next Apply,
+    perhaps made only to change the frequency, so it asks as well."""
+    with _patched(S._MB({BIAS_Q: False})) as mb:
         app = _App(lcr=False)
         app.profile = _bias_profile()
         _go(app, app.load_bench_profile)
-        assert mb.calls == [], mb.calls
-        assert app.lcr_bias_on.get() is True   # waits for a deliberate Apply
+        qs = _questions(mb, BIAS_Q)
+        assert len(qs) == 1 and "next Apply" in qs[0][2], mb.calls
+        assert app.lcr_bias_on.get() is False
         assert app.status_bar.text == (
-            "Bench profile 'BENCH' loaded. LCR fields only (not "
-            "connected)"), app.status_bar.text
+            "Bench profile 'BENCH': LCR fields only (not connected) with "
+            "the bias OFF (you said No)"), app.status_bar.text
+    with _patched(S._MB({BIAS_Q: True})):
+        app = _App(lcr=False)
+        app.profile = _bias_profile()
+        _go(app, app.load_bench_profile)
+        assert app.lcr_bias_on.get() is True
 
 
 def test_a_busy_lcr_is_reported_not_sent():
@@ -727,7 +736,7 @@ def test_a_busy_lcr_is_reported_not_sent():
         _go(app, app.load_bench_profile)
         assert app.lcr.calls == [], app.lcr.calls
         assert app.status_bar.text == (
-            "Bench profile 'BENCH' loaded. LCR not sent (another LCR "
+            "Bench profile 'BENCH': LCR not sent (another LCR "
             "command was running, load again)"), app.status_bar.text
 
 
@@ -741,7 +750,7 @@ def test_an_lcr_field_apply_rejects_is_reported_not_sent():
         assert [c[1] for c in mb.calls] == ['Configuration Error'], mb.calls
         assert app.lcr.calls == [], app.lcr.calls
         assert app.status_bar.text == (
-            "Bench profile 'BENCH' loaded. LCR not sent (see its "
+            "Bench profile 'BENCH': LCR not sent (see its "
             "message)"), app.status_bar.text
 
 
@@ -754,9 +763,103 @@ def test_bias_and_live_channel_both_asked_in_one_profile():
         assert app.lcr.bias_sent() == [False], app.lcr.calls
         assert app.sg.writes == [], app.sg.writes
         assert app.status_bar.text == (
-            "Bench profile 'BENCH' loaded. LCR sent with the bias OFF "
+            "Bench profile 'BENCH': LCR sent with the bias OFF "
             "(you said No), SG CH1 skipped (output ON, you said No)"), \
             app.status_bar.text
+
+
+def test_a_write_error_in_the_apply_is_not_reported_as_sent():
+    """The apply's worker raises after its box said nothing yet: the box
+    shows the error and the status must not say sent."""
+    with _patched(S._MB()) as mb:
+        app = _App()
+        app.sg.fail = lambda entry: entry[0] == 'set_load_polarity'
+        app.preset = BOTH
+        _go(app, app.sg_load_preset)
+        assert [c[1] for c in mb.calls] == ['Configuration Error'] * 2, \
+            mb.calls
+        assert app.status_bar.text == (
+            "Preset 'P': SG CH1 not sent (see its message), SG CH2 not "
+            "sent (see its message)"), app.status_bar.text
+
+
+def test_the_state_read_is_drained_and_held_under_the_io_lock():
+    with _patched(S._MB({LIVE_Q: False})):
+        app = _live_app()
+        app.preset = DC_HALF
+        _go(app, app.sg_load_preset)
+        tl = app.sg.timeline
+        assert tl[:3] == [S.DRAIN, ('outp', 1), ('read', 1)], tl
+        assert app.sg.drain_owned == [True], app.sg.drain_owned
+        assert app.sg.read_owned[:2] == [True, True], app.sg.read_owned
+
+
+def test_the_profile_summary_waits_for_the_lcr_and_scope_lines():
+    """With the SG read refused, the summary would have gone up first and
+    the LCR apply's own line would have hidden the skipped SG."""
+    with _patched(S._MB()):
+        app = _App(lcr=True)
+        app.profile = dict(_bias_profile(on=False), siggen=DC_HALF)
+        app.bg_refuse = 0
+        app._bg_busy.add('sg-io')
+        _go(app, app.load_bench_profile)
+        assert app.status_bar.text == (
+            "Bench profile 'BENCH': LCR sent, SG CH1 not loaded (the SG "
+            "was busy, load again)"), app.status_bar.text
+
+
+def test_an_error_mid_load_frees_the_load_flag():
+    with _patched(S._MB()):
+        app = _App()
+        app.preset = BOTH
+
+        def boom(ch):
+            raise RuntimeError('panel gone')
+        app._sg_update_visibility = boom
+        _go(app, app.sg_load_preset)
+        assert not app._sg_loading
+        assert 'SG CH1 not sent (bad value: panel gone)' in \
+            app.status_bar.text, app.status_bar.text
+        app._sg_update_visibility = lambda ch: None
+        _go(app, app.sg_load_preset)          # a later load still runs
+        assert app.sent(1) and app.sent(2), app.sg.writes
+
+
+def test_an_error_outside_the_guarded_steps_still_ends_the_load():
+    """Even the lock note raising (a window going away) ends the load with
+    its flag freed and the channel saying why."""
+    with _patched(S._MB()):
+        app = _App()
+        app._sldea_live_ch = 1
+        app.preset = BOTH
+
+        def gone(ch):
+            raise RuntimeError('window gone')
+        app._sg_live_locked = gone
+        _go(app, app.sg_load_preset)
+        assert not app._sg_loading
+        assert "SG CH1 not loaded (error: window gone)" in             app.status_bar.text, app.status_bar.text
+        assert app.sg.writes == [], app.sg.writes
+
+
+def test_a_button_only_skip_says_so():
+    with _patched(S._MB({LIVE_Q: False})):
+        app = _App()
+        app.sg_channel_widgets[1]['output'].set(True)
+        app.preset = DC_HALF
+        _go(app, app.sg_load_preset)
+        assert app.status_bar.text == \
+            "Preset 'P': SG CH1 skipped (Output button ON, you said No)", \
+            app.status_bar.text
+
+
+def test_an_unread_bswv_still_shows_load_and_polarity():
+    text = gui.sg_live_load_text(
+        1, 'preset', gui.sg_levels_from_read(
+            None, {'state': True, 'load': 'HZ', 'polarity': 'NOR'}),
+        {'wave': 'DC', 'offset': 0.5, 'load': '50', 'polarity': 'NOR'})
+    assert 'Now:  levels not read; load High-Z, polarity NOR' in text, text
+    assert 'Load changes from High-Z to 50 ohm' in text, text
 
 
 def test_no_status_line_says_outputs_untouched():

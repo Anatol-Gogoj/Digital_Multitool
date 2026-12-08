@@ -1437,7 +1437,13 @@ def test_a_capture_on_a_held_camera_says_so_and_gives_the_preview_back():
         app.sg = object()                     # connected, never written
         app._sg_sweep_locked = lambda ch: False
         app.cam_seq_focus.set(False)
+        mb = gui.messagebox
+        mb.on_ask = (lambda kind, title:
+                     True if title == gui.CAM_STEP_Q else None)
         app.cam_toggle_sequence()
+        # its own box comes first (#521): the camera is resolved after it
+        assert [c[1] for c in mb.calls][:1] == [gui.CAM_STEP_Q], mb.calls
+        del mb.calls[0]
 
     for title, start in (("Timed capture", start_timed),
                          ("Stepped capture", start_stepped)):

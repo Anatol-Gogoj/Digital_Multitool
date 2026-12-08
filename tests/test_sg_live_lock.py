@@ -471,7 +471,9 @@ SG_WRITERS = {
     'gui.InstrumentControlGUI._on_app_close': (
         'shutdown', 'window close: stops a running run first; zeroes the '
                     "run's channel if the run set it to DC and has not "
-                    'finished (#460), then switches both outputs OFF',
+                    'finished (#460), and every channel a Webcam DC offset '
+                    'sweep was started on (#521), then switches both '
+                    'outputs OFF',
         {'set_offset': 1, 'set_output': 1}),
     'gui.InstrumentControlGUI.apply_sg_channel': (
         'locked', 'Apply, and every preset / bench-profile load through it',
@@ -489,8 +491,12 @@ SG_WRITERS = {
     # (claude/sldea-sweep-interlock) has each of these two read
     # _sldea_live_ch before every write instead; without it they do not
     # check at all.
+    # #521: after its levels it zeroes its own channel (0 V, output OFF),
+    # done, Stop or error, unless a LIVE run has claimed that channel
+    # (tests/test_cam_step_zero.py)
     'gui.InstrumentControlGUI._cam_seq_worker': (
-        'worker', 'Webcam stepped sweep', {'set_basic_wave': 1}),
+        'worker', 'Webcam stepped sweep: the levels, then its zero',
+        {'set_basic_wave': 1, 'set_offset': 1, 'set_output': 1}),
     'gui.InstrumentControlGUI._cam_timed_worker': (
         'worker', 'Webcam timed capture: its burst trigger',
         {'burst_trigger': 1}),

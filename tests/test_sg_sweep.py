@@ -1668,7 +1668,7 @@ def test_reconnect_is_refused_while_a_sweep_owns_either_channel():
 def test_the_webcam_sweep_and_timed_trigger_refuse_the_sweeps_channel():
     """Refused before the preview is stopped or the camera is touched;
     the other channel still starts."""
-    with _tempfile.TemporaryDirectory() as tmp, T._patched(T._MB()) as mb:
+    with _tempfile.TemporaryDirectory() as tmp,             T._patched(T._MB({T.CAM_Q: True})) as mb:
         app = T._App(tmp)
         app._sg_sweep_ch, app.sg_sweeping = 1, True
         app.cam_sg_ch = T._var('1')
@@ -1689,7 +1689,8 @@ def test_the_webcam_sweep_and_timed_trigger_refuse_the_sweeps_channel():
         app.cam_tm_trigger = T._var('CH2 burst trigger')
         app._cam_start_timed()
         app.cam_seq_thread.join(5)
-        assert mb.titles() == [SWEEP_LOCK, SWEEP_LOCK], mb.calls
+        # the stepped capture's own box (#521) came only for CH2
+        assert mb.titles() == [SWEEP_LOCK, SWEEP_LOCK, T.CAM_Q], mb.calls
         assert {w[2] for w in app.sg.writes} == {2}, app.sg.writes
         assert ('burst_trigger', 2) in [w[1:3] for w in app.sg.writes]
 

@@ -205,6 +205,10 @@ SG_SWEEP_CSV_HEADER = (
 # answer by.
 SG_LIVE_LOAD_Q = "SG output is ON"
 LCR_BIAS_LOAD_Q = "Turn LCR bias ON?"
+# The 4055B's output impedance the Load setting assumes (SG_FIELD_TOOLTIPS
+# 'load': amplitude is calibrated for the Load setting, and into an open
+# circuit the real voltage is ~2x the 50 Ohm value).
+SG_SOURCE_OHMS = 50.0
 
 
 def _volts_text(value):
@@ -215,10 +219,33 @@ def _volts_text(value):
         return '?'
 
 
+def sg_load_ohms(load):
+    """A Load value ('HZ', 'High-Z', '50', 50.0) -> ohms, or None for
+    High-Z. Raises ValueError for anything else."""
+    text = str(load).strip()
+    if text.upper() in ('HZ', 'HIZ', 'HIGHZ', 'HIGH-Z', SG_LOAD_HIGHZ.upper()):
+        return None
+    ohms = float(text)
+    if ohms <= 0:
+        raise ValueError(f"load {text!r} is not a resistance")
+    return ohms
+
+
+def sg_load_text(load):
+    """'High-Z', '50 ohm', or the raw value when it is neither."""
+    try:
+        ohms = sg_load_ohms(load)
+    except (TypeError, ValueError):
+        return str(load)
+    return SG_LOAD_HIGHZ if ohms is None else f"{ohms:g} ohm"
+
+
 def sg_peak_v(wave, amp_vpp, offset_v):
-    """The largest |V| a channel reaches as programmed: |offset| + Vpp/2
-    for the waveforms with an amplitude (ARB included), |offset| for DC.
-    None when it cannot be bounded (NOISE) or a value is missing."""
+    """The largest |V| a channel is set to: |offset| + Vpp/2 for the
+    waveforms with an amplitude (ARB included), |offset| for DC. None when
+    it cannot be bounded (NOISE) or a value is missing. This is the level
+    as set for the channel's Load; sg_highz_factor gives what a High-Z
+    input such as the Trek sees."""
     try:
         off = abs(float(offset_v))
     except (TypeError, ValueError):
@@ -233,68 +260,127 @@ def sg_peak_v(wave, amp_vpp, offset_v):
         return None
 
 
+def sg_highz_factor(load):
+    """How much higher than set a High-Z input sees the output when the
+    Load setting is `load`: 1 for High-Z, (R + 50) / R for R ohms (2 for
+    50 ohm). None when the load cannot be read."""
+    try:
+        ohms = sg_load_ohms(load)
+    except (TypeError, ValueError):
+        return None
+    return 1.0 if ohms is None else (ohms + SG_SOURCE_OHMS) / ohms
+
+
 def sg_levels_text(levels):
-    """{'wave', 'amp', 'offset', 'stdev', 'mean'} -> 'SINE, 2 Vpp, offset
-    0 V' (only the levels that waveform uses)."""
+    """{'wave', 'amp', 'offset', 'stdev', 'mean', 'load', 'polarity'} ->
+    'SINE, 2 Vpp, offset 0 V; load High-Z, polarity NOR' (only the levels
+    that waveform uses; load and polarity when known)."""
     wave = levels.get('wave') or '?'
     if wave == 'DC':
-        return f"DC, offset {_volts_text(levels.get('offset'))} V"
-    if wave == 'NOISE':
-        return (f"NOISE, stdev {_volts_text(levels.get('stdev'))} V, "
+        text = f"DC, offset {_volts_text(levels.get('offset'))} V"
+    elif wave == 'NOISE':
+        text = (f"NOISE, stdev {_volts_text(levels.get('stdev'))} V, "
                 f"mean {_volts_text(levels.get('mean'))} V")
-    return (f"{wave}, {_volts_text(levels.get('amp'))} Vpp, "
-            f"offset {_volts_text(levels.get('offset'))} V")
+    else:
+        text = (f"{wave}, {_volts_text(levels.get('amp'))} Vpp, "
+                f"offset {_volts_text(levels.get('offset'))} V")
+    extra = []
+    if levels.get('load') is not None:
+        extra.append(f"load {sg_load_text(levels['load'])}")
+    if levels.get('polarity'):
+        extra.append(f"polarity {levels['polarity']}")
+    return f"{text}; {', '.join(extra)}" if extra else text
 
 
-def sg_levels_from_bswv(bswv):
-    """A BSWV? read (BK4055B.get_basic_wave_dict) as sg_levels_text's
-    dict; None when there is no read."""
+def sg_levels_from_read(bswv, outp):
+    """The generator's own read of a channel (BK4055B.get_basic_wave_dict
+    and get_output_dict) as sg_levels_text's dict; None with no BSWV
+    read."""
     if not bswv:
         return None
+    outp = outp or {}
     return {'wave': bswv.get('WVTP'), 'amp': bswv.get('AMP'),
             'offset': bswv.get('OFST'), 'stdev': bswv.get('STDEV'),
-            'mean': bswv.get('MEAN')}
+            'mean': bswv.get('MEAN'), 'load': outp.get('load'),
+            'polarity': outp.get('polarity')}
 
 
 def sg_new_levels(state, panel):
-    """The levels a channel will be sent once `state` (a preset
-    ChannelState) is written over the panel's current values `panel`
-    (same keys as sg_levels_text's dict). Mirrors _sg_fill_channel: a key
-    the state lacks keeps the panel's value, and so does a waveform the
-    box does not know."""
+    """What a channel will be sent once `state` (a preset ChannelState) is
+    written over the panel's current values `panel` (sg_levels_text's keys
+    plus 'burst'). Mirrors _sg_fill_channel: a key the state lacks keeps
+    the panel's value, and so does a waveform or polarity the box does not
+    know."""
     wave = state.get('waveform')
     out = {'wave': wave if wave in BK4055B.WAVEFORMS else panel.get('wave')}
     for key in ('amp', 'offset', 'stdev', 'mean'):
         skey = SG_STATE_KEYS[key]
         out[key] = state[skey] if skey in state else panel.get(key)
+    out['load'] = state['load'] if state.get('load') else panel.get('load')
+    out['polarity'] = (state['polarity']
+                       if state.get('polarity') in ('NOR', 'INVT')
+                       else panel.get('polarity'))
+    out['burst'] = (bool(state['burst_on']) if 'burst_on' in state
+                    else panel.get('burst'))
     return out
 
 
-def sg_live_load_text(ch, source, now, new, read_error=None):
+def sg_live_load_text(ch, source, now, new, read_error=None,
+                      button_only=False, burst_was=None):
     """The default-No question for loading `source` (a preset, a bench
-    profile) into SG channel `ch` while its output is ON, or while its
-    output state could not be read (`read_error`). `now` is the box's own
-    read of the channel (None: no read), `new` what will be sent."""
-    peak = sg_peak_v(new.get('wave'), new.get('amp'), new.get('offset'))
-    if peak is not None:
-        peak_text = (f"{peak:g} V ({peak:g} kV at the DEA if CH{ch} "
-                     f"feeds the Trek)")
-    elif new.get('wave') == 'NOISE':
-        peak_text = "not bounded (noise)"
+    profile) into SG channel `ch`. Asked when the generator reads the
+    output ON, when its state could not be read (`read_error`), or when it
+    reads OFF but the Output button shows ON (`button_only`). `now` is the
+    generator's own read (None: no read), `new` what will be sent
+    (sg_new_levels), `burst_was` the panel's burst tick before the load."""
+    if read_error is not None:
+        head = (f"SG CH{ch}'s output state could not be read "
+                f"({read_error}); it may be ON.")
+    elif button_only:
+        head = (f"SG CH{ch}'s output reads OFF at the generator, but its "
+                f"Output button shows ON; it may be ON.")
     else:
-        peak_text = "unknown"
-    head = (f"SG CH{ch}'s output is ON." if read_error is None else
-            f"SG CH{ch}'s output state could not be read ({read_error}); "
-            f"it may be ON.")
-    return (f"{head}\n\n"
-            f"Loading this {source} changes CH{ch}'s levels at once; the "
-            f"output stays as it is.\n\n"
-            f"  Now:  {sg_levels_text(now) if now else 'could not be read'}"
-            f"\n  New:  {sg_levels_text(new)}\n"
-            f"  New peak:  {peak_text}\n\n"
-            f"Change CH{ch} now?\n"
-            f"No skips CH{ch}: its fields and the instrument keep what "
-            f"they have.")
+        head = f"SG CH{ch}'s output is ON."
+    peak = sg_peak_v(new.get('wave'), new.get('amp'), new.get('offset'))
+    factor = sg_highz_factor(new.get('load'))
+    if peak is None:
+        peak_text = ("not bounded (noise)" if new.get('wave') == 'NOISE'
+                     else "unknown")
+    elif factor is None:
+        peak_text = (f"{peak:g} V as set (load {sg_load_text(new['load'])} "
+                     f"not understood: into a High-Z input it may be more)")
+    elif factor == 1.0:
+        peak_text = (f"{peak:g} V ({peak:g} kV at the DEA if CH{ch} feeds "
+                     f"the Trek)")
+    else:
+        hz = peak * factor
+        peak_text = (f"{peak:g} V as set for {sg_load_text(new['load'])}, "
+                     f"about {hz:.3g} V into a High-Z input such as the "
+                     f"Trek ({hz:.3g} kV at the DEA if CH{ch} feeds it)")
+    lines = [head, "",
+             f"Loading this {source} changes CH{ch} at once; the output "
+             f"stays as it is.", "",
+             f"  Now:  {sg_levels_text(now) if now else 'not read'}",
+             f"  New:  {sg_levels_text(new)}",
+             f"  New peak:  {peak_text}"]
+    if now and now.get('load') is not None and new.get('load') is not None \
+            and sg_highz_factor(now['load']) != factor:
+        lines.append(f"  Load changes from {sg_load_text(now['load'])} to "
+                     f"{sg_load_text(new['load'])}: the same numbers give "
+                     f"a different real voltage.")
+    if now and now.get('polarity') and new.get('polarity') \
+            and now['polarity'] != new['polarity']:
+        lines.append(f"  Polarity changes from {now['polarity']} to "
+                     f"{new['polarity']}: the output flips sign.")
+    if burst_was is not None and new.get('burst') is not None \
+            and bool(burst_was) != bool(new['burst']):
+        lines.append(f"  Burst changes from {'ON' if burst_was else 'OFF'} "
+                     f"to {'ON' if new['burst'] else 'OFF'} (as the panel "
+                     f"shows it).")
+    lines += ["", f"Change CH{ch} now?",
+              f"No skips CH{ch}: its fields and the instrument keep what "
+              f"they have."]
+    return '\n'.join(lines)
 
 
 def sg_load_report(report):
@@ -306,8 +392,8 @@ def loaded_status(head, parts):
     """Status-bar text after a preset or profile load: `head`, then what
     happened to each part ('LCR sent', 'SG CH1 skipped (...)')."""
     parts = [p for p in parts if p]
-    return f"{head} -- {', '.join(parts)}" if parts else \
-        f"{head} -- nothing in it to send"
+    return f"{head}. {', '.join(parts)}" if parts else \
+        f"{head}. Nothing in it to send"
 
 
 def lcr_bias_load_text(bias_v):
@@ -1493,7 +1579,15 @@ class InstrumentControlGUI:
         """Write profile `p` into the fields and push it to whatever is
         connected. `done(parts)` runs on the main thread once the SG part
         has been decided and sent, with a list of what happened to each
-        part ('LCR sent', 'SG CH1 skipped (...)', ...) for the status bar."""
+        part ('LCR sent', 'SG CH1 skipped (...)', ...) for the status bar.
+
+        Refused whole while an SG preset or profile load is still under way
+        (its questions or applies), so two loads never mix the bench."""
+        if getattr(self, '_sg_loading', False):
+            if done is not None:
+                done(["not loaded: another preset or profile is still "
+                      "loading, load again"])
+            return
         parts = []
         lcr = p.get('lcr') or {}
         if lcr:
@@ -1521,8 +1615,8 @@ class InstrumentControlGUI:
                 bias_note = ' with the bias OFF (you said No)'
             self.lcr_bias_on.set(bias_on)
             self.lcr_autorange.set(bool(lcr.get('autorange', True)))
-            parts.append(f"LCR sent{bias_note}" if self.lcr
-                         else "LCR fields only (not connected)")
+            if not self.lcr:
+                parts.append("LCR fields only (not connected)")
         scope = p.get('scope') or {}
         chans = scope.get('channels') or {}
         for ch in range(1, 5):
@@ -1548,7 +1642,18 @@ class InstrumentControlGUI:
         # back what it relies on: the SG channel driving the Trek, and the
         # scope's monitor channels, timebase and trigger.
         if self.lcr and lcr:
-            self.apply_lcr_config()
+            # Apply refuses while another LCR command holds its key (a
+            # continuous-read tick, a sweep) and stops on a bad field with
+            # its own box; it holds the key from the moment its write
+            # starts, so that is what says it was sent.
+            busy = getattr(self, '_bg_busy', set())
+            if 'lcr-io' in busy:
+                parts.append("LCR not sent (another LCR command was "
+                             "running, load again)")
+            else:
+                self.apply_lcr_config()
+                parts.append(f"LCR sent{bias_note}" if 'lcr-io' in busy
+                             else "LCR not sent (see its message)")
         if self.scope and scope:
             self.apply_all_scope_config()
         if scope:
@@ -9638,127 +9743,223 @@ class InstrumentControlGUI:
         connected, push the CONFIGURATION (never the output on/off state).
 
         A channel whose output is ON changes level the moment its apply
-        lands (through the Trek 1 V = 1 kV at the DEA), so before anything
-        is written each channel's output state is read from the box
-        (C<n>:OUTP?, the read every connect makes, echo-checked) in the
-        background under the SG's busy key (#524). A channel the box reads
-        ON, or whose Output button shows ON, or whose state could not be
-        read, gets a default-No question naming its current and new
-        levels and the new peak; No skips it whole: its fields and the
-        instrument keep what they have. A channel a LIVE run or the sweep
-        owns is not read or asked about; its fields are filled and its
-        apply refuses it with its own note, as before.
+        lands (through the Trek 1 V = 1 kV at the DEA), so the channels go
+        one at a time, read, then asked, then written, before the next is
+        read (#524):
+        * the read (C<n>:OUTP?, the read every connect makes, echo-checked;
+          C<n>:BSWV? too when the channel may be ON, for the question's
+          "Now" line) runs in the background under the SG's busy key, and
+          the apply takes that key again with nothing between, so no other
+          Signal Gen command (Output ON included) runs between a channel's
+          read and its write unless a question is open;
+        * a channel the generator reads ON, whose Output button shows ON,
+          or whose state could not be read gets a default-No question
+          naming its current and new levels, load and polarity and the
+          new peak; No skips it whole: its fields and the instrument keep
+          what they have;
+        * a channel a LIVE run, the SG sweep or the Webcam tab's stepped
+          capture owns is neither filled nor written;
+        * while a load is under way another is refused (`_sg_loading`).
 
         `source` names what is being loaded in the question ('preset',
-        'bench profile'). `done(report)` runs on the main thread once
-        every channel has been decided and its apply has finished, with
-        report {ch: what happened} for the status bar (sg_load_report)."""
-        wanted = {}
+        'bench profile'). `done(report)` runs on the main thread once every
+        channel has been decided and its apply has finished, with report
+        {ch: what happened} for the status bar (sg_load_report)."""
+        wanted = []
         for ch in (1, 2):
             state = channels.get(str(ch)) or channels.get(ch)
             if state:
-                wanted[ch] = state
+                wanted.append((ch, state))
         report = {}
 
-        def finish():
+        def report_done():
             if done is not None:
                 done(report)
 
         if not wanted:
-            finish()
+            report_done()
+            return
+        if getattr(self, '_sg_loading', False):
+            for ch, _state in wanted:
+                report[ch] = "not loaded (another load is still running)"
+            report_done()
             return
         if not self.sg:
-            for ch, state in wanted.items():
-                self._sg_fill_channel(ch, state)
-                report[ch] = "fields only (SG not connected)"
-            finish()
+            for ch, state in wanted:
+                try:
+                    self._sg_fill_channel(ch, state)
+                    report[ch] = "fields only (SG not connected)"
+                except Exception as e:
+                    report[ch] = f"not loaded (bad value: {e})"
+            report_done()
             return
+        sg = self.sg
+        self._sg_loading = True
+
+        def finish():
+            self._sg_loading = False
+            report_done()
 
         def owner(ch):
-            """Who holds `ch` right now, or None (the quiet form of
-            _sg_live_locked / _sg_sweep_locked, which open a box)."""
+            """Who holds `ch` right now, or None."""
             if getattr(self, '_sldea_live_ch', None) == ch:
-                return "a LIVE SLDEA run owns it"
+                return 'live'
             if getattr(self, '_sg_sweep_ch', None) == ch:
-                return "the SG sweep owns it"
+                return 'sweep'
+            if (getattr(self, '_cam_seq_kind', None) == 'sweep'
+                    and getattr(self, '_cam_seq_ch', None) == ch
+                    and self._cam_worker_alive()):
+                return 'webcam'
             return None
 
-        to_read = [ch for ch in wanted if owner(ch) is None]
+        def refuse(ch, held):
+            """Report (and, for a LIVE run or the sweep, show the
+            channel's own lock note) why `ch` is not touched."""
+            if held == 'live':
+                self._sg_live_locked(ch)
+                report[ch] = "refused (a LIVE SLDEA run owns it)"
+            elif held == 'sweep':
+                self._sg_sweep_locked(ch)
+                report[ch] = "refused (the SG sweep owns it)"
+            else:
+                report[ch] = ("refused (the Webcam tab's stepped capture "
+                              "is writing it)")
 
-        def work():
-            """VISA half: {ch: (output ON?, BSWV read or None, error)};
-            output None when it could not be read."""
-            out = {}
-            for ch in to_read:
+        def step(idx=0):
+            if idx >= len(wanted):
+                finish()
+                return
+            ch, state = wanted[idx]
+
+            def nxt():
+                step(idx + 1)
+
+            if self.sg is not sg:
+                report[ch] = ("not loaded (the SG was reconnected or "
+                              "disconnected)")
+                nxt()
+                return
+            held = owner(ch)
+            if held:
+                refuse(ch, held)
+                nxt()
+                return
+            widgets = self.sg_channel_widgets[ch]
+            button_on = bool(widgets['output'].get())
+
+            def work():
+                """VISA half: (output ON?, OUTP? read, BSWV? read, error);
+                ON is None when it could not be read."""
                 try:
-                    on = bool(self.sg.get_output_dict(
-                        ch, check_echo=True).get('state'))
+                    outp = sg.get_output_dict(ch, check_echo=True)
+                    on = bool(outp.get('state'))
                 except Exception as e:
-                    out[ch] = (None, None, e)
-                    continue
+                    return None, None, None, e
                 bswv = None
-                if on:
+                if on or button_on:
                     try:   # only for the question's "Now" line
-                        bswv = self.sg.get_basic_wave_dict(
-                            ch, check_echo=True)
+                        bswv = sg.get_basic_wave_dict(ch, check_echo=True)
                     except Exception:
                         bswv = None
-                out[ch] = (on, bswv, None)
-            return out
+                return on, outp, bswv, None
 
-        def decided(result, error):
-            result = result or {}
-            go = []
-            for ch, state in wanted.items():
-                if ch not in to_read:
-                    go.append(ch)         # its apply refuses it, loudly
-                    continue
-                widgets = self.sg_channel_widgets[ch]
-                on, bswv, read_error = result.get(
-                    ch, (None, None, error or "no reply"))
-                if on is False and not widgets['output'].get():
-                    go.append(ch)
-                    continue
-                panel = {'wave': widgets['waveform'].get()}
-                for key in ('amp', 'offset', 'stdev', 'mean'):
-                    if key in widgets:
-                        panel[key] = widgets[key].get()
-                question = sg_live_load_text(
-                    ch, source, sg_levels_from_bswv(bswv),
-                    sg_new_levels(state, panel),
-                    read_error=None if on is not None else read_error)
-                if messagebox.askyesno(SG_LIVE_LOAD_Q, question,
-                                       default='no'):
-                    go.append(ch)
-                elif on is None:
-                    report[ch] = ("skipped (its output state could not be "
-                                  "read; you said No)")
+            def decided(result, error):
+                try:
+                    go = decide(result, error)
+                except Exception as e:     # never stall the chain
+                    report[ch] = f"not loaded (error: {e})"
+                    messagebox.showerror("Load Error", f"SG CH{ch}: {e}")
+                    go = False
+                if go:
+                    send()
                 else:
-                    report[ch] = "skipped (output ON; you said No)"
-            for ch in go:
-                self._sg_fill_channel(ch, wanted[ch])
+                    nxt()
 
-            # The applies run in the background under one shared busy key,
-            # so firing both at once would drop CH2 -- chain it behind CH1.
-            def chain(idx=0):
-                if idx >= len(go):
-                    finish()
-                    return
-                ch = go[idx]
+            def decide(result, error):
+                """Main thread: ask if needed, then fill. True to send."""
+                on, outp, bswv, read_error = result or (
+                    None, None, None, error or "no reply")
+                if self.sg is not sg:
+                    report[ch] = ("not loaded (the SG was reconnected or "
+                                  "disconnected)")
+                    return False
                 held = owner(ch)
                 if held:
-                    report[ch] = f"refused ({held})"
-                elif 'sg-io' in getattr(self, '_bg_busy', ()):
-                    report[ch] = "not sent (the SG was busy; load again)"
+                    refuse(ch, held)
+                    return False
+                button = bool(widgets['output'].get())
+                if on is False and not button:
+                    pass                                  # OFF: no question
                 else:
-                    report[ch] = "sent"
-                self.apply_sg_channel(ch, _then=lambda: chain(idx + 1))
-            chain()
+                    panel = {'wave': widgets['waveform'].get(),
+                             'load': widgets['load'].get(),
+                             'polarity': widgets['polarity'].get(),
+                             'burst': bool(widgets['burst_on'].get())}
+                    for key in ('amp', 'offset', 'stdev', 'mean'):
+                        if key in widgets:
+                            panel[key] = widgets[key].get()
+                    question = sg_live_load_text(
+                        ch, source, sg_levels_from_read(bswv, outp),
+                        sg_new_levels(state, panel),
+                        read_error=read_error if on is None else None,
+                        button_only=on is False,
+                        burst_was=panel['burst'])
+                    if not messagebox.askyesno(SG_LIVE_LOAD_Q, question,
+                                               default='no'):
+                        report[ch] = (
+                            "skipped (output state unreadable, you said No)"
+                            if on is None else
+                            "skipped (output ON, you said No)")
+                        return False
+                    # The question took time: check again what was
+                    # checked before it.
+                    if self.sg is not sg:
+                        report[ch] = ("not loaded (the SG was reconnected "
+                                      "or disconnected)")
+                        return False
+                    held = owner(ch)
+                    if held:
+                        refuse(ch, held)
+                        return False
+                    if 'sg-io' in self._bg_busy:
+                        report[ch] = ("not sent (another Signal Gen command "
+                                      "was running, load again)")
+                        return False
+                try:
+                    self._sg_fill_channel(ch, state)
+                except Exception as e:
+                    report[ch] = f"not sent (bad value: {e})"
+                    messagebox.showerror("Load Error", f"SG CH{ch}: {e}")
+                    return False
+                return True
 
-        if not self._run_bg(work, decided, busy='sg-io'):
-            for ch in wanted:
-                report[ch] = "not loaded (the SG was busy; load again)"
-            finish()
+            def send():
+                # apply_sg_channel calls _then at once when it refuses or
+                # rejects a field (with its own box), and later, from its
+                # finish, when its write was started.
+                returned = []
+
+                def then():
+                    if not returned and report.get(ch) == "sent":
+                        report[ch] = "not sent (see its message)"
+                    nxt()
+
+                report[ch] = "sent"
+                try:
+                    self.apply_sg_channel(ch, _then=then)
+                except Exception as e:     # e.g. a Load it cannot parse
+                    returned.append(True)
+                    report[ch] = f"not sent (bad value: {e})"
+                    messagebox.showerror("Load Error", f"SG CH{ch}: {e}")
+                    nxt()
+                    return
+                returned.append(True)
+
+            if not self._run_bg(work, decided, busy='sg-io'):
+                report[ch] = "not loaded (the SG was busy, load again)"
+                nxt()
+
+        step()
 
     def _sg_fill_channel(self, ch, state):
         """Write one preset ChannelState into channel `ch`'s widgets (no

@@ -146,8 +146,8 @@ SIGGEN = Page(
         ("ARB and presets", (
             "USB cannot carry waveform data. Draw it in Waveform Editor... "
             "and use its flash-drive export; Upload & Select needs LAN.",
-            "Load Preset applies both channels; it never switches an "
-            "output.",
+            "Load Preset never switches outputs; ON channels are asked "
+            "first.",
         )),
     ),
     manual=_manual("Signal Generator — BK 4055B"),

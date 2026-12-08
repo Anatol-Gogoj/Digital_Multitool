@@ -38,7 +38,7 @@
    },
    {
     "label": "Tools > Load Bench Profile…",
-    "what": "Restores a named snapshot into the fields and pushes it to whatever is connected; outputs are never switched."
+    "what": "Restores a named snapshot into the fields and pushes it to whatever is connected; outputs are never switched. A signal-generator channel whose output is ON, and an LCR bias the profile would turn ON, are asked about first (default No)."
    },
    {
     "label": "Tools > Delete Bench Profile…",
@@ -72,7 +72,7 @@
   ],
   "cautions": [
    "Closing the main window is a shutdown: signal-generator outputs go off, LCR bias goes off, a running SLDEA test is stopped (best-effort: the run gets about 3 s to set its signal-generator channel to 0 V and switch it off; a run still going after that has its channel set to 0 V by the close, then both signal-generator outputs are switched off), and instruments return to front-panel control.",
-   "Loading a bench profile immediately rewrites the settings of every connected instrument (outputs stay as they are) — do not load one mid-measurement. During a live SLDEA run, what the run relies on is held back with a warning: the SG channel driving the Trek, and the scope's V_Out and I_Out channels, timebase and trigger.",
+   "Loading a bench profile immediately rewrites the settings of every connected instrument (outputs are never switched, but a signal-generator channel whose output is ON, and an LCR bias the profile would turn ON, are asked about first, default No) — do not load one mid-measurement. During a live SLDEA run, what the run relies on is held back with a warning: the SG channel driving the Trek, and the scope's V_Out and I_Out channels, timebase and trigger.",
    "If the status bar says the shared drive was unavailable and the save went to a local copy, the profile/preset is on this PC only — colleagues cannot see it until it is saved again with the share back.",
    "Update Software… replaces the shared deployment for everyone on the bench, not just you; after it finishes you must restart the app to actually run the new version.",
    "Update Software… and its Restart now both refuse while an SLDEA run is going — LIVE, DRY, or still stopping after ■ Abort — and while a Signal Gen sweep owns a channel. A restart replaces the app at once, so it would end a LIVE run before the run could set the signal generator back to 0 V, leaving the Trek energized, and a sweep before it switched its channel OFF. ■ Abort the run or stop the sweep, or let it finish, then update.",
@@ -484,7 +484,7 @@
    },
    {
     "label": "Save Preset / Load Preset / Delete Preset",
-    "what": "Named presets store BOTH channels; Load fills the fields and pushes the configuration to the instrument (output state untouched)."
+    "what": "Named presets store BOTH channels; Load fills the fields and pushes the configuration to the instrument. Outputs are never switched, but a channel whose output is ON is asked about first (default No), with its current and new levels."
    },
    {
     "label": "Save to File... / Load from File...",

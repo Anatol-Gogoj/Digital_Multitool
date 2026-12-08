@@ -196,6 +196,129 @@ SG_SWEEP_CSV_HEADER = (
     'Read-back Frequency (Hz)', 'Read-back Amplitude (Vpp)',
     'Read-back Offset (V)', 'Read-back matches')
 
+# ---- Presets and bench profiles into a live channel (#524) ----------------
+# Loading an SG preset or a bench profile pushes waveform and levels into
+# each channel it holds. Into a channel whose output is ON that changes the
+# level at once (through the Trek 1 V = 1 kV at the DEA), so the load asks
+# first, default No, and No skips the channel. A bench profile that would
+# switch the LCR meter's DC bias ON asks too. The titles are what the tests
+# answer by.
+SG_LIVE_LOAD_Q = "SG output is ON"
+LCR_BIAS_LOAD_Q = "Turn LCR bias ON?"
+
+
+def _volts_text(value):
+    """A level as the boxes print it: '0.5', or '?' when unknown."""
+    try:
+        return f"{float(value):g}"
+    except (TypeError, ValueError):
+        return '?'
+
+
+def sg_peak_v(wave, amp_vpp, offset_v):
+    """The largest |V| a channel reaches as programmed: |offset| + Vpp/2
+    for the waveforms with an amplitude (ARB included), |offset| for DC.
+    None when it cannot be bounded (NOISE) or a value is missing."""
+    try:
+        off = abs(float(offset_v))
+    except (TypeError, ValueError):
+        return None
+    if wave == 'DC':
+        return off
+    if wave not in SG_FIELD_WAVEFORMS['amp']:
+        return None
+    try:
+        return off + abs(float(amp_vpp)) / 2.0
+    except (TypeError, ValueError):
+        return None
+
+
+def sg_levels_text(levels):
+    """{'wave', 'amp', 'offset', 'stdev', 'mean'} -> 'SINE, 2 Vpp, offset
+    0 V' (only the levels that waveform uses)."""
+    wave = levels.get('wave') or '?'
+    if wave == 'DC':
+        return f"DC, offset {_volts_text(levels.get('offset'))} V"
+    if wave == 'NOISE':
+        return (f"NOISE, stdev {_volts_text(levels.get('stdev'))} V, "
+                f"mean {_volts_text(levels.get('mean'))} V")
+    return (f"{wave}, {_volts_text(levels.get('amp'))} Vpp, "
+            f"offset {_volts_text(levels.get('offset'))} V")
+
+
+def sg_levels_from_bswv(bswv):
+    """A BSWV? read (BK4055B.get_basic_wave_dict) as sg_levels_text's
+    dict; None when there is no read."""
+    if not bswv:
+        return None
+    return {'wave': bswv.get('WVTP'), 'amp': bswv.get('AMP'),
+            'offset': bswv.get('OFST'), 'stdev': bswv.get('STDEV'),
+            'mean': bswv.get('MEAN')}
+
+
+def sg_new_levels(state, panel):
+    """The levels a channel will be sent once `state` (a preset
+    ChannelState) is written over the panel's current values `panel`
+    (same keys as sg_levels_text's dict). Mirrors _sg_fill_channel: a key
+    the state lacks keeps the panel's value, and so does a waveform the
+    box does not know."""
+    wave = state.get('waveform')
+    out = {'wave': wave if wave in BK4055B.WAVEFORMS else panel.get('wave')}
+    for key in ('amp', 'offset', 'stdev', 'mean'):
+        skey = SG_STATE_KEYS[key]
+        out[key] = state[skey] if skey in state else panel.get(key)
+    return out
+
+
+def sg_live_load_text(ch, source, now, new, read_error=None):
+    """The default-No question for loading `source` (a preset, a bench
+    profile) into SG channel `ch` while its output is ON, or while its
+    output state could not be read (`read_error`). `now` is the box's own
+    read of the channel (None: no read), `new` what will be sent."""
+    peak = sg_peak_v(new.get('wave'), new.get('amp'), new.get('offset'))
+    if peak is not None:
+        peak_text = (f"{peak:g} V ({peak:g} kV at the DEA if CH{ch} "
+                     f"feeds the Trek)")
+    elif new.get('wave') == 'NOISE':
+        peak_text = "not bounded (noise)"
+    else:
+        peak_text = "unknown"
+    head = (f"SG CH{ch}'s output is ON." if read_error is None else
+            f"SG CH{ch}'s output state could not be read ({read_error}); "
+            f"it may be ON.")
+    return (f"{head}\n\n"
+            f"Loading this {source} changes CH{ch}'s levels at once; the "
+            f"output stays as it is.\n\n"
+            f"  Now:  {sg_levels_text(now) if now else 'could not be read'}"
+            f"\n  New:  {sg_levels_text(new)}\n"
+            f"  New peak:  {peak_text}\n\n"
+            f"Change CH{ch} now?\n"
+            f"No skips CH{ch}: its fields and the instrument keep what "
+            f"they have.")
+
+
+def sg_load_report(report):
+    """{ch: what happened} -> 'SG CH1 sent, SG CH2 skipped (...)'."""
+    return ', '.join(f"SG CH{ch} {report[ch]}" for ch in sorted(report))
+
+
+def loaded_status(head, parts):
+    """Status-bar text after a preset or profile load: `head`, then what
+    happened to each part ('LCR sent', 'SG CH1 skipped (...)')."""
+    parts = [p for p in parts if p]
+    return f"{head} -- {', '.join(parts)}" if parts else \
+        f"{head} -- nothing in it to send"
+
+
+def lcr_bias_load_text(bias_v):
+    """The default-No question for a bench profile that would switch the
+    LCR meter's DC bias ON."""
+    return (f"This bench profile switches the LCR meter's DC bias ON at "
+            f"{_volts_text(bias_v)} V as soon as it loads.\n\n"
+            f"Turn the bias ON?\n"
+            f"No loads everything else with the bias OFF.")
+
+
 # Arbitrary waveforms are back on: the editor exports a flash-drive .bin
 # that the 4055B recalls from its FRONT USB port, so no waveform data has to
 # cross the USB wire. The driver still refuses upload_arb over USB (the
@@ -1329,8 +1452,10 @@ class InstrumentControlGUI:
     # A profile is a widget-level snapshot of the whole bench (LCR, scope,
     # both sig-gen channels). Entry values are stored as their raw strings
     # so Save never fails on a half-typed field; Load writes them back and
-    # pushes the config to whichever instruments are connected (outputs
-    # are never switched by a profile load).
+    # pushes the config to whichever instruments are connected. A load never
+    # switches an SG output on or off, but it does change the levels of a
+    # channel that is ON, so such a channel is asked about first, and so is
+    # a profile that would switch the LCR bias ON (#524).
 
     def _collect_bench_profile(self):
         scope_channels = {}
@@ -1364,7 +1489,12 @@ class InstrumentControlGUI:
             'siggen': self._sg_collect_state(),
         }
 
-    def _apply_bench_profile(self, p):
+    def _apply_bench_profile(self, p, done=None):
+        """Write profile `p` into the fields and push it to whatever is
+        connected. `done(parts)` runs on the main thread once the SG part
+        has been decided and sent, with a list of what happened to each
+        part ('LCR sent', 'SG CH1 skipped (...)', ...) for the status bar."""
+        parts = []
         lcr = p.get('lcr') or {}
         if lcr:
             if lcr.get('mode') in BK894.MODES:
@@ -1377,8 +1507,22 @@ class InstrumentControlGUI:
                     self._set_entry(widget, lcr[key])
             if lcr.get('speed') in BK894.APERTURE_SPEEDS:
                 self.lcr_speed.set(lcr['speed'])
-            self.lcr_bias_on.set(bool(lcr.get('bias_on')))
+            # Apply below sends the bias state, so a profile saved with the
+            # bias ON would switch it ON at load: ask first, default No,
+            # and No loads the rest with the bias OFF (#524). With no LCR
+            # connected nothing is sent; the tick waits for Apply.
+            bias_on = bool(lcr.get('bias_on'))
+            bias_note = ''
+            if bias_on and self.lcr and not messagebox.askyesno(
+                    LCR_BIAS_LOAD_Q,
+                    lcr_bias_load_text(self.lcr_bias_volt.get()),
+                    default='no'):
+                bias_on = False
+                bias_note = ' with the bias OFF (you said No)'
+            self.lcr_bias_on.set(bias_on)
             self.lcr_autorange.set(bool(lcr.get('autorange', True)))
+            parts.append(f"LCR sent{bias_note}" if self.lcr
+                         else "LCR fields only (not connected)")
         scope = p.get('scope') or {}
         chans = scope.get('channels') or {}
         for ch in range(1, 5):
@@ -1407,8 +1551,19 @@ class InstrumentControlGUI:
             self.apply_lcr_config()
         if self.scope and scope:
             self.apply_all_scope_config()
+        if scope:
+            parts.append("scope sent" if self.scope
+                         else "scope fields only (not connected)")
+
+        def sg_done(report):
+            if done is not None:
+                done(parts + ([sg_load_report(report)] if report else []))
+
         if p.get('siggen'):
-            self._sg_apply_state(p['siggen'])
+            self._sg_apply_state(p['siggen'], done=sg_done,
+                                 source='bench profile')
+        else:
+            sg_done({})
 
     def export_bench_profile_file(self):
         """Browse to a file and save the whole current bench setup there."""
@@ -1428,7 +1583,8 @@ class InstrumentControlGUI:
 
     def import_bench_profile_file(self):
         """Browse to a bench-profile file and apply it to every connected
-        instrument (outputs untouched, same as a library load)."""
+        instrument, the same way as a library load (#524: a live SG
+        channel and the LCR bias are asked about first)."""
         path = filedialog.askopenfilename(
             title="Load bench profile from file",
             filetypes=[("Profile files", "*.json"), ("All files", "*.*")])
@@ -1439,10 +1595,11 @@ class InstrumentControlGUI:
         except Exception as e:
             messagebox.showerror("Load from File", str(e))
             return
-        self._apply_bench_profile(profile)
-        self.status_bar.config(
-            text=f"Bench profile loaded from file: {os.path.basename(path)} "
-                 "-- pushed to every connected instrument (outputs untouched)")
+        head = f"Bench profile loaded from file: {os.path.basename(path)}"
+        self._apply_bench_profile(
+            profile,
+            done=lambda parts: self.status_bar.config(
+                text=loaded_status(head, parts)))
 
     def save_bench_profile(self):
         name = simpledialog.askstring("Save Bench Profile",
@@ -1468,10 +1625,11 @@ class InstrumentControlGUI:
             except Exception as e:
                 messagebox.showerror("Load Bench Profile", str(e))
                 return
-            self._apply_bench_profile(profile)
-            self.status_bar.config(
-                text=f"Bench profile '{name}' loaded -- pushed to every "
-                     "connected instrument (outputs untouched)")
+            head = f"Bench profile '{name}' loaded"
+            self._apply_bench_profile(
+                profile,
+                done=lambda parts: self.status_bar.config(
+                    text=loaded_status(head, parts)))
         self._bench_profile_pick("Load Bench Profile", action)
 
     def delete_bench_profile(self):
@@ -9475,58 +9633,170 @@ class InstrumentControlGUI:
             channels[ch] = state
         return channels
 
-    def _sg_apply_state(self, channels):
+    def _sg_apply_state(self, channels, done=None, source='preset'):
         """Write a {1|2 -> ChannelState} mapping into the widgets and, if
-        connected, push the CONFIGURATION (not the output state)."""
+        connected, push the CONFIGURATION (never the output on/off state).
+
+        A channel whose output is ON changes level the moment its apply
+        lands (through the Trek 1 V = 1 kV at the DEA), so before anything
+        is written each channel's output state is read from the box
+        (C<n>:OUTP?, the read every connect makes, echo-checked) in the
+        background under the SG's busy key (#524). A channel the box reads
+        ON, or whose Output button shows ON, or whose state could not be
+        read, gets a default-No question naming its current and new
+        levels and the new peak; No skips it whole: its fields and the
+        instrument keep what they have. A channel a LIVE run or the sweep
+        owns is not read or asked about; its fields are filled and its
+        apply refuses it with its own note, as before.
+
+        `source` names what is being loaded in the question ('preset',
+        'bench profile'). `done(report)` runs on the main thread once
+        every channel has been decided and its apply has finished, with
+        report {ch: what happened} for the status bar (sg_load_report)."""
+        wanted = {}
         for ch in (1, 2):
             state = channels.get(str(ch)) or channels.get(ch)
-            if not state:
-                continue
-            widgets = self.sg_channel_widgets[ch]
-            if state.get('waveform') in BK4055B.WAVEFORMS:
-                widgets['waveform'].set(state['waveform'])
-            for key, skey in SG_STATE_KEYS.items():
-                if skey in state:
-                    self._set_entry(widgets[key], state[skey])
-            if state.get('load'):
-                widgets['load'].set(SG_LOAD_HIGHZ if state['load'] == 'HZ'
-                                    else state['load'])
-            if state.get('polarity') in widgets['polarity']['values']:
-                widgets['polarity'].set(state['polarity'])
-            if 'burst_on' in state:
-                widgets['burst_on'].set(bool(state['burst_on']))
-            if 'burst_ncycles' in state:
-                self._set_entry(widgets['burst_ncyc'],
-                                int(state['burst_ncycles']))
-            if state.get('burst_trigger') in ('MAN', 'INT', 'EXT'):
-                widgets['burst_trsr'].set(state['burst_trigger'])
-            if 'burst_period_s' in state:
-                self._set_entry(widgets['burst_prd'], state['burst_period_s'])
-            if 'sync_on' in state:
-                widgets['sync_on'].set(bool(state['sync_on']))
-            if state.get('arb_name'):
-                widgets['arb_name_var'].set(state['arb_name'])
-                # Stage library samples for the preview (best-effort); the
-                # instrument-side select happens in apply_sg_channel and
-                # assumes the arb is already in instrument memory
-                try:
-                    widgets['arb_samples'] = self.sg_presets.load_arb(
-                        state['arb_name'])
-                except Exception:
-                    widgets['arb_samples'] = None
-            self._sg_update_visibility(ch)
-            self._sg_redraw_preview(ch)
-        # The applies run in the background under one shared busy key, so
-        # firing both at once would drop CH2 -- chain it behind CH1 instead.
-        if self.sg:
-            to_apply = [ch for ch in (1, 2)
-                        if channels.get(str(ch)) or channels.get(ch)]
+            if state:
+                wanted[ch] = state
+        report = {}
 
+        def finish():
+            if done is not None:
+                done(report)
+
+        if not wanted:
+            finish()
+            return
+        if not self.sg:
+            for ch, state in wanted.items():
+                self._sg_fill_channel(ch, state)
+                report[ch] = "fields only (SG not connected)"
+            finish()
+            return
+
+        def owner(ch):
+            """Who holds `ch` right now, or None (the quiet form of
+            _sg_live_locked / _sg_sweep_locked, which open a box)."""
+            if getattr(self, '_sldea_live_ch', None) == ch:
+                return "a LIVE SLDEA run owns it"
+            if getattr(self, '_sg_sweep_ch', None) == ch:
+                return "the SG sweep owns it"
+            return None
+
+        to_read = [ch for ch in wanted if owner(ch) is None]
+
+        def work():
+            """VISA half: {ch: (output ON?, BSWV read or None, error)};
+            output None when it could not be read."""
+            out = {}
+            for ch in to_read:
+                try:
+                    on = bool(self.sg.get_output_dict(
+                        ch, check_echo=True).get('state'))
+                except Exception as e:
+                    out[ch] = (None, None, e)
+                    continue
+                bswv = None
+                if on:
+                    try:   # only for the question's "Now" line
+                        bswv = self.sg.get_basic_wave_dict(
+                            ch, check_echo=True)
+                    except Exception:
+                        bswv = None
+                out[ch] = (on, bswv, None)
+            return out
+
+        def decided(result, error):
+            result = result or {}
+            go = []
+            for ch, state in wanted.items():
+                if ch not in to_read:
+                    go.append(ch)         # its apply refuses it, loudly
+                    continue
+                widgets = self.sg_channel_widgets[ch]
+                on, bswv, read_error = result.get(
+                    ch, (None, None, error or "no reply"))
+                if on is False and not widgets['output'].get():
+                    go.append(ch)
+                    continue
+                panel = {'wave': widgets['waveform'].get()}
+                for key in ('amp', 'offset', 'stdev', 'mean'):
+                    if key in widgets:
+                        panel[key] = widgets[key].get()
+                question = sg_live_load_text(
+                    ch, source, sg_levels_from_bswv(bswv),
+                    sg_new_levels(state, panel),
+                    read_error=None if on is not None else read_error)
+                if messagebox.askyesno(SG_LIVE_LOAD_Q, question,
+                                       default='no'):
+                    go.append(ch)
+                elif on is None:
+                    report[ch] = ("skipped (its output state could not be "
+                                  "read; you said No)")
+                else:
+                    report[ch] = "skipped (output ON; you said No)"
+            for ch in go:
+                self._sg_fill_channel(ch, wanted[ch])
+
+            # The applies run in the background under one shared busy key,
+            # so firing both at once would drop CH2 -- chain it behind CH1.
             def chain(idx=0):
-                if idx < len(to_apply):
-                    self.apply_sg_channel(to_apply[idx],
-                                          _then=lambda: chain(idx + 1))
+                if idx >= len(go):
+                    finish()
+                    return
+                ch = go[idx]
+                held = owner(ch)
+                if held:
+                    report[ch] = f"refused ({held})"
+                elif 'sg-io' in getattr(self, '_bg_busy', ()):
+                    report[ch] = "not sent (the SG was busy; load again)"
+                else:
+                    report[ch] = "sent"
+                self.apply_sg_channel(ch, _then=lambda: chain(idx + 1))
             chain()
+
+        if not self._run_bg(work, decided, busy='sg-io'):
+            for ch in wanted:
+                report[ch] = "not loaded (the SG was busy; load again)"
+            finish()
+
+    def _sg_fill_channel(self, ch, state):
+        """Write one preset ChannelState into channel `ch`'s widgets (no
+        I/O); _sg_apply_state decides whether, and sends it."""
+        widgets = self.sg_channel_widgets[ch]
+        if state.get('waveform') in BK4055B.WAVEFORMS:
+            widgets['waveform'].set(state['waveform'])
+        for key, skey in SG_STATE_KEYS.items():
+            if skey in state:
+                self._set_entry(widgets[key], state[skey])
+        if state.get('load'):
+            widgets['load'].set(SG_LOAD_HIGHZ if state['load'] == 'HZ'
+                                else state['load'])
+        if state.get('polarity') in widgets['polarity']['values']:
+            widgets['polarity'].set(state['polarity'])
+        if 'burst_on' in state:
+            widgets['burst_on'].set(bool(state['burst_on']))
+        if 'burst_ncycles' in state:
+            self._set_entry(widgets['burst_ncyc'],
+                            int(state['burst_ncycles']))
+        if state.get('burst_trigger') in ('MAN', 'INT', 'EXT'):
+            widgets['burst_trsr'].set(state['burst_trigger'])
+        if 'burst_period_s' in state:
+            self._set_entry(widgets['burst_prd'], state['burst_period_s'])
+        if 'sync_on' in state:
+            widgets['sync_on'].set(bool(state['sync_on']))
+        if state.get('arb_name'):
+            widgets['arb_name_var'].set(state['arb_name'])
+            # Stage library samples for the preview (best-effort); the
+            # instrument-side select happens in apply_sg_channel and
+            # assumes the arb is already in instrument memory
+            try:
+                widgets['arb_samples'] = self.sg_presets.load_arb(
+                    state['arb_name'])
+            except Exception:
+                widgets['arb_samples'] = None
+        self._sg_update_visibility(ch)
+        self._sg_redraw_preview(ch)
 
     def sg_open_arb_dialog(self, ch):
         """Open the interactive arbitrary-waveform editor for a channel."""
@@ -9572,8 +9842,13 @@ class InstrumentControlGUI:
             return
         try:
             record = self.sg_presets.get(name)
-            self._sg_apply_state(record['channels'])
-            self.status_bar.config(text=f"Preset loaded: {name}")
+            # A live channel is asked about first (#524); the status says
+            # what was sent and what was skipped once that is decided.
+            self._sg_apply_state(
+                record['channels'], source='preset',
+                done=lambda report: self.status_bar.config(
+                    text=loaded_status(f"Preset loaded: {name}",
+                                       [sg_load_report(report)])))
         except Exception as e:
             messagebox.showerror("Load Error", str(e))
 
@@ -9604,9 +9879,11 @@ class InstrumentControlGUI:
         except Exception as e:
             messagebox.showerror("Load from File", str(e))
             return
-        self._sg_apply_state(channels)
-        self.status_bar.config(
-            text=f"Preset loaded from file: {os.path.basename(path)}")
+        head = f"Preset loaded from file: {os.path.basename(path)}"
+        self._sg_apply_state(
+            channels, source='preset',
+            done=lambda report: self.status_bar.config(
+                text=loaded_status(head, [sg_load_report(report)])))
 
     def sg_delete_preset(self):
         """Delete the selected preset."""

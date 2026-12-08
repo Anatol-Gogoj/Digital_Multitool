@@ -377,7 +377,7 @@ class _App:
         done(result, error)
         return True
 
-    def _sg_apply_state(self, channels):
+    def _sg_apply_state(self, channels, done=None, source=None):
         self.sg_states.append(channels)   # the SG's own lock is not in scope
 
     # --- SLDEA side -----------------------------------------------------

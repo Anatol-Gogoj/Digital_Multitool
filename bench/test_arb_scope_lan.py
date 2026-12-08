@@ -12,12 +12,13 @@ variable; with neither the script stops before connecting.
         .venv/bin/python bench/test_arb_scope_lan.py --sg 2 --scope-ch 1
 
 HV WARNING (#525): on the SLDEA bench SG CH1 feeds the Trek, where 1 V at
-the SG is 1 kV at the fixture; this plan plays 2 Vpp (1 V peak). Move the
-BNC off the Trek control input first, or switch the Trek HV off at its
-front panel. --sg has no default; the script shows the channel and the
-peak volts and waits for a typed "yes" before it sends anything to the
-SG, and on every exit after that (pass, failure, error, Ctrl+C) it sets
-the channel's offset to 0 V and switches its output OFF.
+the SG is 1 kV at the fixture; this plan plays 2 Vpp arbs (shown as up
+to 2 V peak, see ARB_PEAK_BOUND). Move the BNC off the Trek control input
+first, or switch the Trek HV off at its front panel. --sg has no default;
+the script shows the channel and the peak volts and waits for a typed
+"yes" before any write to the SG, and on every exit after that (pass,
+failure, error, Ctrl+C, SIGTERM, SIGHUP) it sets the channel's offset to
+0 V and switches its output OFF.
 
 Verified 2026-07-22: ring-down / gaussian-doublet / synthetic-ECG all r>=0.999.
 """
@@ -41,6 +42,12 @@ SCOPE_CH = 1
 FREQ = 1000.0        # Hz
 AMP = 2.0            # Vpp
 NPTS = 1024
+# What the operator is told before the output goes ON. AMP/2 (1 V) holds
+# when the 4055B maps int16 full scale to +-AMP/2; whether it instead
+# stretches an asymmetric arb (the ECG: +1 / about -0.3 after _norm) to
+# AMP peak-to-peak around 0 V is not bench-verified, so the prompt shows
+# the bound that covers both: the whole swing, AMP volts.
+ARB_PEAK_BOUND = AMP
 OUT = '/tmp/lan_arb_selftest.png'
 
 
@@ -112,7 +119,7 @@ def main(argv=None):
     print(f"Connecting (SG via {source})...")
     sg = BK4055B(resource=sg_res)
     scope = None
-    armed = False      # True from just before the first write to the SG
+    restore = None     # set (armed) just before the first write to the SG
     zeroed = True
     stopped = False
     results = {}
@@ -123,9 +130,9 @@ def main(argv=None):
         if not guard.confirm(
                 sg_ch, f"this self-test uploads {len(arbs)} arbs and switches "
                        f"the output ON, wired to scope CH{scope_ch}.",
-                peak_v=guard.peak_volts([(AMP, 0.0)])):
+                peak_v=ARB_PEAK_BOUND):
             return guard.EXIT_NOT_CONFIRMED
-        armed = True
+        restore = guard.arm()
         # A known start: nothing on until the first arb is loaded.
         sg.set_output(sg_ch, False)
         sg.set_load_polarity(sg_ch, load='HZ', polarity='NOR')
@@ -155,12 +162,12 @@ def main(argv=None):
             print(f"  {name:18s} freq={meas.get('freq')!s:>10}  "
                   f"pk2pk={meas.get('pk2pk')!s:>8}  shape r={corr:.3f}")
     except KeyboardInterrupt:
-        print("\nStopped by Ctrl+C."
-              + ("" if armed else " Nothing was sent to the SG."))
+        print("\nStopped (Ctrl+C or a stop signal)."
+              + ("" if restore else " Nothing was sent to the SG."))
         stopped = True
     finally:
-        if armed:
-            zeroed = guard.safe_stop(sg, sg_ch)
+        if restore is not None:
+            zeroed = guard.disarm(sg, sg_ch, restore)
         sg.close()
         if scope is not None:
             scope.close()

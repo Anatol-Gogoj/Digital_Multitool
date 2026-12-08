@@ -13,9 +13,9 @@ HV WARNING (#525): on the SLDEA bench SG CH1 feeds the Trek, where 1 V at
 the SG is 1 kV at the fixture, and this plan reaches 1.5 V peak. Move the
 BNC off the Trek control input first, or switch the Trek HV off at its
 front panel. --sg has no default; the script shows the channel and the
-plan's peak volts and waits for a typed "yes" before it sends anything to
-the SG, and on every exit after that (pass, failure, error, Ctrl+C) it
-sets the channel's offset to 0 V and switches its output OFF.
+plan's peak volts and waits for a typed "yes" before any write to the
+SG, and on every exit after that (pass, failure, error, Ctrl+C, SIGTERM,
+SIGHUP) it sets the channel's offset to 0 V and switches its output OFF.
 
 The SG resource is --resource, else the SCPI_SG_LAN environment variable,
 else USB discovery. The sig gen output LOAD is set to High-Z to match the
@@ -153,7 +153,7 @@ def main(argv=None):
     print(f"Connecting (SG via {source})...")
     sg = BK4055B(resource=resource)
     scope = None
-    armed = False      # True from just before the first write to the SG
+    restore = None     # set (armed) just before the first write to the SG
     zeroed = True
     passed = 0
     rc = None
@@ -165,7 +165,7 @@ def main(argv=None):
                 args.sg, f"this self-test switches the output ON, wired to "
                          f"scope CH{args.scope}.", peak_v=plan_peak()):
             return guard.EXIT_NOT_CONFIRMED
-        armed = True
+        restore = guard.arm()
         # A known start: nothing on until the first case asks for it.
         sg.set_output(args.sg, False)
         # Match the scope's 1 MOhm input so set Vpp == observed Vpp.
@@ -175,12 +175,12 @@ def main(argv=None):
             if run_case(sg, scope, args.sg, args.scope, label, wave, freq, amp, offset):
                 passed += 1
     except KeyboardInterrupt:
-        print("\nStopped by Ctrl+C."
-              + ("" if armed else " Nothing was sent to the SG."))
+        print("\nStopped (Ctrl+C or a stop signal)."
+              + ("" if restore else " Nothing was sent to the SG."))
         rc = guard.EXIT_CTRL_C
     finally:
-        if armed:
-            zeroed = guard.safe_stop(sg, args.sg)
+        if restore is not None:
+            zeroed = guard.disarm(sg, args.sg, restore)
         sg.close()
         if scope is not None:
             scope.close()

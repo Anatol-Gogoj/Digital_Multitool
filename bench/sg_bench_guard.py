@@ -8,13 +8,22 @@ script that writes to an SG channel uses these helpers so that:
 
 - the channel comes only from a required ``--sg`` (no default);
 - the SG resource comes from ``--resource`` or the ``SCPI_SG_LAN``
-  environment variable (the same one the app reads), never a constant
-  in the script; with neither, the driver's USB discovery is used;
-- nothing is written to the SG until the operator has read the channel,
-  the plan's peak volts and the Trek warning, and typed ``yes``;
+  environment variable, never a constant in the script; with neither,
+  the driver's USB discovery is used. (The app reads the same variable
+  but falls back to its own LAN address and then USB; these scripts do
+  not fall back: an exported SCPI_SG_LAN is the only resource tried.)
+- no write reaches the SG until the operator has read the channel, the
+  plan's peak volts and the Trek warning, and typed ``yes`` (opening the
+  instrument and ``*IDN?`` queries come before; they change no output);
 - once anything has been written, every exit path (pass, failure,
-  exception, Ctrl+C) sets the channel's offset to 0 V and then switches
-  its output OFF.
+  exception, Ctrl+C, SIGTERM, a closed terminal's SIGHUP, Ctrl+Break on
+  Windows) sets the channel's offset to 0 V and then switches its output
+  OFF. A SIGKILL, a power cut or a crash of the interpreter cannot be
+  caught: the SG then keeps its last state.
+
+Use: ``restore = guard.arm()`` right before the first write, and in the
+``finally`` of the same ``try``: ``zeroed = guard.disarm(sg, ch, restore)``
+when ``restore`` is not None.
 
 The exit writes are the same two the app's Abort and window-close paths
 send, in the same order (``set_offset(ch, 0.0)`` then
@@ -92,8 +101,9 @@ def confirm(sg_ch, action, peak_v=None, out=print, ask=None):
     """Show what is about to happen on SG CH<sg_ch> and wait for ``yes``.
 
     action: one plain sentence on what the script will do to the channel.
-    peak_v: the plan's highest output level in volts, or None for a script
-    that never switches the output on.
+    peak_v: the plan's highest output level in volts (an upper bound where
+    the exact level is not known), or None for a script that never
+    switches the output on.
     ask: the prompt function (default ``input``), looked up at call time so
     tests can replace builtins.input.
     Returns True only for a typed ``yes`` (case and surrounding spaces
@@ -111,6 +121,8 @@ def confirm(sg_ch, action, peak_v=None, out=print, ask=None):
     else:
         out(f"    {TREK_LINE}")
     out(f"    {MOVE_LINE}")
+    out(f"    With channel coupling or tracking on at the SG, the other "
+        f"channel follows this one.")
     try:
         answer = ask(f"Type yes to drive SG CH{sg_ch} (anything else stops "
                      f"with nothing sent to the SG): ")
@@ -122,47 +134,113 @@ def confirm(sg_ch, action, peak_v=None, out=print, ask=None):
     return False
 
 
+# Signals that end a run. While a script is armed the termination ones
+# raise KeyboardInterrupt (as Ctrl+C does), so its finally zeroes the SG;
+# while the zeroing writes go out all of them are ignored.
+_STOP_SIGNALS = ('SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK')
+_TRAP_SIGNALS = ('SIGTERM', 'SIGHUP', 'SIGBREAK')
+
+
+def _swap_handlers(names, handler):
+    """Install handler for each named signal this platform has; returns
+    [(signum, previous)] for the ones that took (main thread only)."""
+    saved = []
+    for name in names:
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            saved.append((sig, signal.signal(sig, handler)))
+        except (ValueError, OSError, RuntimeError):
+            pass
+    return saved
+
+
+def _put_back(saved):
+    for sig, old in reversed(saved):
+        if old is None:     # set outside Python: the default is closest
+            old = (signal.default_int_handler if sig == signal.SIGINT
+                   else signal.SIG_DFL)
+        try:
+            signal.signal(sig, old)
+        except (ValueError, OSError, RuntimeError):
+            pass
+
+
+def _raise_interrupt(signum, frame):
+    raise KeyboardInterrupt
+
+
+def arm():
+    """Call right before the first SG write. SIGTERM, SIGHUP and SIGBREAK
+    then raise KeyboardInterrupt, so a killed job or a closed terminal
+    runs the script's finally (and its zeroing) instead of dying with the
+    output on. Returns the restore callable ``disarm`` needs."""
+    saved = _swap_handlers(_TRAP_SIGNALS, _raise_interrupt)
+    return lambda: _put_back(saved)
+
+
+def disarm(sg, sg_ch, restore, out=print, attempts=5):
+    """Zero SG CH<sg_ch> (see safe_stop), then put the signal handlers back.
+
+    A Ctrl+C that lands in the few bytecodes before safe_stop shields
+    itself would skip the zeroing, so an interrupted attempt is retried.
+    Returns True when the offset-0 and OFF writes both landed.
+    """
+    zeroed = False
+    try:
+        for _ in range(attempts):
+            try:
+                zeroed = safe_stop(sg, sg_ch, out=out)
+                break
+            except KeyboardInterrupt:
+                continue
+    finally:
+        if restore is not None:
+            restore()
+    return zeroed
+
+
+def _say(out, text):
+    """Print, but never let a dead terminal stop the zeroing."""
+    try:
+        out(text)
+    except Exception:
+        pass
+
+
 def safe_stop(sg, sg_ch, out=print):
     """Offset 0 V, then output OFF, on SG CH<sg_ch>; True when both landed.
 
     The same two writes, in the same order, as the app's Abort and
     window-close paths. Each is tried on its own, so a failed offset write
-    still leaves the OFF attempt. Ctrl+C is ignored while they are sent so
-    a second press cannot cut the zeroing short; the previous handler is
-    put back afterwards.
+    still leaves the OFF attempt. Ctrl+C, SIGTERM, SIGHUP and SIGBREAK are
+    ignored while they are sent, so a second press cannot cut the zeroing
+    short; the previous handlers are put back afterwards. Nothing is
+    printed until both writes have been tried.
     """
-    installed = False
-    old_handler = None
-    try:
-        old_handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
-        installed = True
-    except (ValueError, OSError):      # not the main thread: carry on
-        pass
-    offset_ok = output_off = False
+    saved = _swap_handlers(_STOP_SIGNALS, signal.SIG_IGN)
+    offset_err = off_err = None
     try:
         try:
             sg.set_offset(sg_ch, 0.0)
-            offset_ok = True
         except Exception as e:
-            out(f"SG CH{sg_ch}: setting the offset to 0 V failed: {e}")
+            offset_err = e
         try:
             sg.set_output(sg_ch, False)
-            output_off = True
         except Exception as e:
-            out(f"SG CH{sg_ch}: switching the output OFF failed: {e}")
+            off_err = e
     finally:
-        if installed:
-            try:
-                # None means a handler set outside Python: the default
-                # is the closest thing we can put back.
-                signal.signal(signal.SIGINT, old_handler
-                              if old_handler is not None
-                              else signal.default_int_handler)
-            except (ValueError, OSError):
-                pass
-    if offset_ok and output_off:
-        out(f"SG CH{sg_ch}: offset 0 V, output OFF.")
+        _put_back(saved)
+    if offset_err is not None:
+        _say(out, f"SG CH{sg_ch}: setting the offset to 0 V failed: "
+                  f"{offset_err}")
+    if off_err is not None:
+        _say(out, f"SG CH{sg_ch}: switching the output OFF failed: {off_err}")
+    if offset_err is None and off_err is None:
+        _say(out, f"SG CH{sg_ch}: offset 0 V, output OFF.")
         return True
-    out(f"!!! SG CH{sg_ch} NOT CONFIRMED ZEROED. Switch the Trek HV off at "
-        f"its front panel and turn CH{sg_ch} off on the SG front panel.")
+    _say(out, f"!!! SG CH{sg_ch} NOT CONFIRMED ZEROED. Switch the Trek HV off "
+              f"at its front panel and turn CH{sg_ch} off on the SG front "
+              f"panel.")
     return False

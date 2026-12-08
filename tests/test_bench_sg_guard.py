@@ -3,15 +3,15 @@
 
 On the SLDEA bench SG CH1 feeds the Trek (1 V at the SG = 1 kV at the
 fixture). These pin, with a fake BK4055B that records every call, that
-bench/test_siggen_scope.py, bench/test_arb_scope_lan.py and
-bench/test_arb_chained.py:
+bench/test_siggen_scope.py, bench/test_arb_scope_lan.py,
+bench/test_arb_chained.py and bench/test_arb_scope.py:
 
 - exit with a usage error when --sg is missing (no default channel);
 - take the SG resource from --resource or SCPI_SG_LAN, never a constant;
 - send nothing to the SG before the operator types ``yes``, and never
   switch an output ON before it;
-- after a pass, a failure, an exception and Ctrl+C, end with offset 0 V
-  and then output OFF on the --sg channel;
+- after a pass, a failure, an exception, Ctrl+C and SIGTERM, end with
+  offset 0 V and then output OFF on the --sg channel;
 - still offer --list with no hardware (test_siggen_scope.py).
 
 And the shared helpers in bench/sg_bench_guard.py: the prompt text, the
@@ -53,6 +53,7 @@ def _load(name):
 siggen = _load('test_siggen_scope')
 lan = _load('test_arb_scope_lan')
 chained = _load('test_arb_chained')
+arbscope = _load('test_arb_scope')
 
 LAN_RES = 'TCPIP0::<sg-address>::INSTR'
 
@@ -84,9 +85,12 @@ class FakeSG:
     log = None              # set per test
     fail = {}               # method name -> exception to raise
     instances = []
+    uploaded = {}           # arb name -> samples
+    current = None          # samples of the arb last selected
 
     _resample = staticmethod(_RealBK4055B._resample)
     samples_to_int16 = staticmethod(_RealBK4055B.samples_to_int16)
+    ARB_DEFAULT_POINTS = _RealBK4055B.ARB_DEFAULT_POINTS
 
     def __init__(self, resource=None):
         self.resource = resource if resource else 'USB0::FAKE::INSTR'
@@ -123,6 +127,7 @@ class FakeSG:
     def upload_arb(self, ch, name, samples, **kw):
         self._rec('upload_arb', ch, name)
         clean = name
+        FakeSG.uploaded[clean] = list(samples)
         self.last_payload = self.samples_to_int16(
             self._resample(samples, kw.get('points') or len(samples)))
         self.wvdt_reply = b'C1:WVDT WVNM,' + clean.encode() + b',WAVEDATA,' \
@@ -131,6 +136,10 @@ class FakeSG:
 
     def select_arb(self, ch, name):
         self._rec('select_arb', ch, name)
+        FakeSG.current = FakeSG.uploaded.get(name)
+
+    def read_raw(self):
+        return self.wvdt_reply
 
     def set_sample_rate(self, ch, mode=None, value=None):
         self._rec('set_sample_rate', ch, mode, value)
@@ -173,6 +182,12 @@ class FakeScope:
     def run(self):
         pass
 
+    def write(self, cmd):
+        pass
+
+    def ask(self, cmd):
+        return '10000'
+
     def get_all_measurements(self, ch):
         self.calls += 1
         if FakeScope.interrupt_at == self.calls:
@@ -180,9 +195,16 @@ class FakeScope:
         return FakeScope.meas(self.calls) if FakeScope.meas else {}
 
     def get_waveform(self, ch):
-        n = 2000
-        dt = 1e-6
-        v = [math.sin(2 * math.pi * 1000.0 * i * dt) for i in range(n)]
+        """Four periods of the arb the SG is playing (1 kHz), so a shape
+        check on it passes; a plain sine when no arb was selected."""
+        src = FakeSG.current
+        if src:
+            v = list(src) * 4
+            dt = 1e-3 / len(src)
+        else:
+            dt = 1e-6
+            v = [math.sin(2 * math.pi * 1000.0 * i * dt) for i in range(2000)]
+        n = len(v)
         return {'t': [i * dt for i in range(n)], 'v': v, 'dt': dt, 'npts': n}
 
     def close(self):
@@ -208,6 +230,8 @@ def rig(mod, answer='yes', env=None, fail=None, meas=None, interrupt_at=None):
     FakeSG.log = log
     FakeSG.fail = dict(fail or {})
     FakeSG.instances = []
+    FakeSG.uploaded = {}
+    FakeSG.current = None
     FakeScope.meas = meas
     FakeScope.interrupt_at = interrupt_at
     saved = {k: getattr(mod, k) for k in ('BK4055B', 'TekMSO24')
@@ -231,6 +255,7 @@ def rig(mod, answer='yes', env=None, fail=None, meas=None, interrupt_at=None):
     else:
         os.environ[guard.SG_ENV] = env
     old_sigint = signal.getsignal(signal.SIGINT)
+    old_sigterm = signal.getsignal(signal.SIGTERM)
     try:
         yield log
     finally:
@@ -243,6 +268,8 @@ def rig(mod, answer='yes', env=None, fail=None, meas=None, interrupt_at=None):
             os.environ[guard.SG_ENV] = old_env
         assert signal.getsignal(signal.SIGINT) == old_sigint, \
             "the guard left SIGINT changed"
+        assert signal.getsignal(signal.SIGTERM) == old_sigterm, \
+            "the guard left SIGTERM changed"
 
 
 def _quiet(fn, *a, **k):
@@ -500,12 +527,21 @@ def test_lan_pass_zeroes_after():
         with rig(lan, env=LAN_RES,
                  meas=lambda n: {'freq': 1000.0, 'pk2pk': 2.0}) as log:
             rc, out = _quiet(lan.main, ['--sg', '1', '--out', png])
-        assert rc in (0, 1), out          # shape score is the fake's, not ours
+        assert rc == 0, out
+        assert 'OVERALL: PASS' in out
         assert os.path.exists(png)
     _assert_safe_order(log, 1)
     assert min(_ons(log)) > log.prompt_index()
     assert FakeSG.instances[0].opened_with == LAN_RES
-    assert '1.00 V peak' in out
+    # The bound, not AMP/2: arb scaling on the 4055B is not bench-verified.
+    assert '2.00 V peak' in out
+
+
+def test_lan_ctrl_c_at_prompt_sends_nothing():
+    with rig(lan, env=LAN_RES, answer=KeyboardInterrupt) as log:
+        rc, out = _quiet(lan.main, ['--sg', '1'])
+    assert rc == guard.EXIT_CTRL_C, rc
+    _assert_nothing_sent(log)
 
 
 def test_lan_exception_zeroes_after():
@@ -565,12 +601,170 @@ def test_chained_usb_refusal_zeroes_after():
     _assert_safe_order(log, 2)
 
 
+def test_chained_ctrl_c_at_prompt_sends_nothing():
+    with rig(chained, env=LAN_RES, answer=KeyboardInterrupt) as log:
+        rc, out = _quiet(chained.main, ['--sg', '2'])
+    assert rc == guard.EXIT_CTRL_C, rc
+    _assert_nothing_sent(log)
+
+
 def test_chained_ctrl_c_zeroes_after():
     with rig(chained, env=LAN_RES,
              fail={'select_arb': KeyboardInterrupt()}) as log:
         rc, out = _quiet(chained.main, ['--sg', '1'])
     assert rc == guard.EXIT_CTRL_C, rc
     _assert_safe_order(log, 1)
+
+
+# -- bench/test_arb_scope.py ---------------------------------------------
+
+ARB_MEAS = {'amplitude': 2.0, 'pk2pk': 2.0, 'mean': 0.0, 'freq': 1000.0}
+
+
+def test_arbscope_requires_sg():
+    with rig(arbscope) as log:
+        rc, out = _quiet(arbscope.main, ['--scope', '1'])
+    assert rc == ('exit', 2) and '--sg is required' in out, (rc, out)
+    assert FakeSG.instances == [] and log == []
+
+
+def test_arbscope_declined_sends_nothing():
+    for extra in ([], ['--readback']):
+        with rig(arbscope, env=LAN_RES, answer='no') as log:
+            rc, out = _quiet(arbscope.main, ['--sg', '2'] + extra)
+        assert rc == guard.EXIT_NOT_CONFIRMED, (extra, rc)
+        _assert_nothing_sent(log)
+
+
+def test_arbscope_pass_zeroes_after():
+    with rig(arbscope, env=LAN_RES, meas=lambda n: dict(ARB_MEAS)) as log:
+        rc, out = _quiet(arbscope.main, ['--sg', '1', '--scope', '1'])
+    assert rc == 0, out
+    _assert_safe_order(log, 1)
+    assert min(_ons(log)) > log.prompt_index()
+    assert '2.00 V peak' in out
+
+
+def test_arbscope_usb_refusal_zeroes_after():
+    with rig(arbscope, fail={'upload_arb': RuntimeError('USB cap')}) as log:
+        try:
+            _quiet(arbscope.main, ['--sg', '2'])
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("the error was swallowed")
+    assert FakeSG.instances[0].opened_with is None
+    _assert_safe_order(log, 2)
+    assert _ons(log) == []
+
+
+def test_arbscope_ctrl_c_mid_run_zeroes_after():
+    with rig(arbscope, env=LAN_RES, meas=lambda n: dict(ARB_MEAS),
+             interrupt_at=1) as log:
+        rc, out = _quiet(arbscope.main, ['--sg', '2'])
+    assert rc == guard.EXIT_CTRL_C, rc
+    _assert_safe_order(log, 2)
+    assert _ons(log)
+
+
+def test_arbscope_readback_never_switches_on_and_zeroes_after():
+    with rig(arbscope, env=LAN_RES) as log:
+        rc, out = _quiet(arbscope.main, ['--sg', '1', '--readback'])
+    assert rc == 0, out
+    assert 'DATA INTACT' in out
+    _assert_safe_order(log, 1)
+    assert _ons(log) == []
+    assert log.sg_writes()[0] == ('sg', 'set_output', 1, False)
+
+
+# -- real signals, the retry and a dead terminal ---------------------------
+
+def test_real_sigint_during_zeroing_is_ignored():
+    """A Ctrl+C raised for real inside each zeroing write neither escapes
+    nor stops the other write."""
+    class Probe(FakeSG):
+        def set_offset(self, ch, v):
+            signal.raise_signal(signal.SIGINT)
+            super().set_offset(ch, v)
+
+        def set_output(self, ch, on):
+            signal.raise_signal(signal.SIGINT)
+            super().set_output(ch, on)
+
+    FakeSG.log = Log()
+    FakeSG.fail = {}
+    before = signal.getsignal(signal.SIGINT)
+    assert guard.safe_stop(Probe(), 2, out=lambda s: None) is True
+    assert FakeSG.log.sg_writes() == [('sg', 'set_offset', 2, 0.0),
+                                      ('sg', 'set_output', 2, False)]
+    assert signal.getsignal(signal.SIGINT) == before
+
+
+def test_real_sigterm_while_armed_zeroes():
+    """SIGTERM mid-run (a killed job; SIGHUP is trapped the same way on
+    Linux) ends the run through the zeroing, not with the output on."""
+    class TermScope(FakeScope):
+        def get_all_measurements(self, ch):
+            signal.raise_signal(signal.SIGTERM)
+            return {}
+
+    old = siggen.TekMSO24
+    with rig(siggen) as log:
+        siggen.TekMSO24 = TermScope
+        try:
+            rc, out = _quiet(siggen.main, ['--sg', '1'])
+        finally:
+            siggen.TekMSO24 = old
+    assert rc == guard.EXIT_CTRL_C, rc
+    assert _ons(log), "the run never got as far as an output ON"
+    _assert_safe_order(log, 1)
+
+
+def test_arm_traps_and_disarm_restores():
+    before = signal.getsignal(signal.SIGTERM)
+    restore = guard.arm()
+    try:
+        assert signal.getsignal(signal.SIGTERM) is guard._raise_interrupt
+    finally:
+        FakeSG.log = Log()
+        FakeSG.fail = {}
+        guard.disarm(FakeSG(), 1, restore, out=lambda s: None)
+    assert signal.getsignal(signal.SIGTERM) == before
+
+
+def test_disarm_retries_an_interrupted_stop():
+    real = guard.safe_stop
+    calls = []
+
+    def flaky(sg, ch, out=print):
+        calls.append(ch)
+        if len(calls) == 1:
+            raise KeyboardInterrupt      # landed before the shield
+        return real(sg, ch, out=out)
+
+    FakeSG.log = Log()
+    FakeSG.fail = {}
+    guard.safe_stop = flaky
+    try:
+        assert guard.disarm(FakeSG(), 2, None, out=lambda s: None) is True
+    finally:
+        guard.safe_stop = real
+    assert len(calls) == 2
+    assert FakeSG.log.sg_writes() == [('sg', 'set_offset', 2, 0.0),
+                                      ('sg', 'set_output', 2, False)]
+
+
+def test_dead_terminal_cannot_stop_the_zeroing():
+    def dead(_text):
+        raise OSError(5, 'Input/output error')   # a closed terminal
+
+    FakeSG.log = Log()
+    FakeSG.fail = {'set_offset': OSError('link down')}
+    try:
+        assert guard.safe_stop(FakeSG(), 1, out=dead) is False
+    finally:
+        FakeSG.fail = {}
+    assert FakeSG.log.sg_writes()[-1] == ('sg', 'set_output', 1, False)
 
 
 def _run():

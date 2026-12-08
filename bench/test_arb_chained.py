@@ -31,12 +31,13 @@ else USB discovery. Run against USB (no --resource, SCPI_SG_LAN unset) to
 confirm upload_arb correctly REFUSES rather than wedging/truncating.
 
 HV precaution (#525): this script never switches an output on, but it
-selects an arb on the --sg channel, and whether a WVDT write changes a
-channel's live waveform is not known. On the SLDEA bench SG CH1 feeds the
-Trek (1 V = 1 kV). --sg has no default; the script waits for a typed
-"yes" before it sends anything to the SG, switches the channel's output
-OFF before the first upload, and on every exit after that sets the
-channel's offset to 0 V and switches its output OFF.
+selects an arb on the --sg channel (BSWV WVTP,ARB changes a channel's
+live waveform), and whether a WVDT write does too is not known. On the
+SLDEA bench SG CH1 feeds the Trek (1 V = 1 kV). --sg has no default; the
+script waits for a typed "yes" before any write to the SG, switches the
+channel's output OFF before the first upload, and on every exit after
+that (pass, failure, error, Ctrl+C, SIGTERM, SIGHUP) sets the channel's
+offset to 0 V and switches its output OFF.
 """
 # Runnable from anywhere: put the repo root (one level up) on sys.path
 # so the app modules import when this file is executed directly.
@@ -145,7 +146,7 @@ def main(argv=None):
 
     print(f"Connecting (SG via {source})...")
     sg = BK4055B(resource=resource)
-    armed = False      # True from just before the first write to the SG
+    restore = None     # set (armed) just before the first write to the SG
     zeroed = True
     rc = None
     try:
@@ -158,16 +159,16 @@ def main(argv=None):
                          "and selects one on this channel. It never "
                          "switches the output ON."):
             return guard.EXIT_NOT_CONFIRMED
-        armed = True
+        restore = guard.arm()
         sg.set_output(args.sg, False)
         rc = _stages(sg, args)
     except KeyboardInterrupt:
-        print("\nStopped by Ctrl+C."
-              + ("" if armed else " Nothing was sent to the SG."))
+        print("\nStopped (Ctrl+C or a stop signal)."
+              + ("" if restore else " Nothing was sent to the SG."))
         rc = guard.EXIT_CTRL_C
     finally:
-        if armed:
-            zeroed = guard.safe_stop(sg, args.sg)
+        if restore is not None:
+            zeroed = guard.disarm(sg, args.sg, restore)
         sg.close()
     return rc if zeroed else guard.EXIT_NOT_ZEROED
 

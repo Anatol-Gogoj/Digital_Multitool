@@ -743,6 +743,18 @@ def cam_step_text(ch, key, values, outp, bswv, error=None):
     wave = (str(bswv.get('WVTP', '')).upper()
             if isinstance(bswv, dict) else '')
     amp, off = _cam_step_num(bswv, 'AMP'), _cam_step_num(bswv, 'OFST')
+    # With a resistive Load set, the generator sets its level for that load;
+    # into the Trek's high-impedance input the open-circuit level is
+    # (R + 50) / R times higher, assuming the usual 50 ohm output impedance
+    # (not bench-checked on the 4055B): twice the level for 50 ohm.
+    load = outp.get('load') if isinstance(outp, dict) else None
+    factor = 1.0
+    if load and load != 'HZ':
+        try:
+            r = float(load)
+            factor = (r + 50.0) / r if r > 0 and math.isfinite(r) else None
+        except (TypeError, ValueError):
+            factor = None
     peak = floor = why = None
     if not wave:
         floor = vmax if ofst else vmax / 2
@@ -762,9 +774,14 @@ def cam_step_text(ch, key, values, outp, bswv, error=None):
         peak = abs(off) + vmax / 2
     else:
         floor, why = vmax / 2, "its offset could not be read"
+    if peak is not None and factor is None:
+        floor, why = peak, f"the Load setting ({load}) is not a number of ohms"
+        peak = None
     if peak is not None:
-        head += (f" If CH{ch} feeds the Trek, that is up to {peak + 0.0:g} kV "
-                 f"at the DEA.")
+        head += (f" If CH{ch} feeds the Trek, that is up to "
+                 f"{peak * factor + 0.0:g} kV at the DEA"
+                 + (f" (see the Load note below)." if factor != 1.0
+                    else "."))
     elif floor is not None:
         head += (f" If CH{ch} feeds the Trek, that is at least "
                  f"{floor + 0.0:g} kV at the DEA. The full peak is unknown: "
@@ -785,12 +802,16 @@ def cam_step_text(ch, key, values, outp, bswv, error=None):
                      f"the output as it is written.")
     else:
         parts.append(f"CH{ch} output is OFF (read now).")
-    load = outp.get('load') if isinstance(outp, dict) else None
     if load and load != 'HZ':
-        parts.append(f"CH{ch} Load is set to {load} ohm. Into an input of "
-                     f"higher impedance, like the Trek's, the level can be "
-                     f"higher than set (not bench-checked on this "
-                     f"generator). Set Load to {SG_LOAD_HIGHZ} first.")
+        parts.append(
+            f"CH{ch} Load is set to {load} ohm, so the generator sets each "
+            f"level for that load. Into the Trek's high-impedance input the "
+            f"level is higher: "
+            + (f"{factor:.3g} times the set level, assuming the usual 50 ohm "
+               f"output impedance (not bench-checked on this generator), "
+               f"which the peak above includes." if factor is not None
+               else "by how much is unknown.")
+            + f" Set Load to {SG_LOAD_HIGHZ} first.")
     if ofst:
         parts.append(f"When the sweep ends (done, Stop or an error), CH{ch} "
                      f"is set to 0 V and its output switched OFF.")
@@ -805,14 +826,47 @@ def cam_step_text(ch, key, values, outp, bswv, error=None):
 def cam_step_zero_note(ch, key, errors):
     """(text, ok) for the status line once a stepped capture has zeroed
     its channel (#521): 0 V then output OFF for an offset sweep, output
-    OFF for an amplitude sweep. `errors` are the writes that failed."""
+    OFF for an amplitude sweep, and OFF read back. `errors` are the writes
+    that failed, or the read-back that did not confirm OFF."""
     if errors:
         return (f"SG CH{ch} NOT zeroed ({'; '.join(errors)}): set it to 0 V "
                 f"and its output OFF on the Signal Gen tab", False)
     if key == 'OFST':
-        return f"SG CH{ch} set to 0 V, output OFF", True
-    return (f"SG CH{ch} output OFF (the amplitude was stepped; its offset "
-            f"is as set)"), True
+        return f"SG CH{ch} set to 0 V, output OFF (read back)", True
+    return (f"SG CH{ch} output OFF (read back; the amplitude was stepped, "
+            f"its offset is as set)"), True
+
+
+def cam_sweep_blocks(app, action, parent=None):
+    """True (+ a warning) while a Webcam stepped capture's worker lives,
+    so `action` ('restart' or 'update') must wait (#521 review). Restart
+    now re-execs the process at once: the worker's zero (0 V, output OFF)
+    would never run, and the window-close zero is not part of a restart,
+    so the channel would keep its last level under an app that shows
+    nothing running. A module function, reading the app with getattr, so
+    the stub apps that borrow _restart_app need nothing new."""
+    t = getattr(app, 'cam_seq_thread', None)
+    if (getattr(app, '_cam_seq_kind', None) != 'sweep' or t is None
+            or not t.is_alive()):
+        return False
+    ch = getattr(app, '_cam_seq_ch', None)
+    if action == 'restart':
+        title = "Restart refused: stepped capture running"
+        why = (f"Restarting now would end it before it sets SG CH{ch} to "
+               f"0 V and its output OFF, leaving its last level on the "
+               f"channel.")
+        then = "then press Restart now again."
+    else:
+        title = "Update refused: stepped capture running"
+        why = "Restart now would be refused until it ends anyway."
+        then = "then choose Tools → Update Software… again."
+    messagebox.showwarning(
+        title,
+        f"The Webcam tab's stepped capture is writing SG CH{ch}.\n\n{why}"
+        f"\n\nPress Stop sweep on the Webcam tab (or let it finish) and wait "
+        f"for its status line to say the channel is zeroed, {then}",
+        **({} if parent is None else {'parent': parent}))
+    return True
 
 
 def new_csv_path(folder, prefix):
@@ -2546,6 +2600,8 @@ class InstrumentControlGUI:
             return
         if self._sg_sweep_blocks('update'):
             return
+        if cam_sweep_blocks(self, 'update'):
+            return
         script = self._find_update_script()
         if not script:
             messagebox.showerror(
@@ -2668,6 +2724,8 @@ class InstrumentControlGUI:
         if self._sldea_run_blocks('restart', parent=parent):
             return
         if self._sg_sweep_blocks('restart', parent=parent):
+            return
+        if cam_sweep_blocks(self, 'restart', parent=parent):
             return
         prog, argv = relaunch.restart_command(
             APP_DIR, os.environ, sys.argv, sys.executable)
@@ -12155,6 +12213,17 @@ class InstrumentControlGUI:
         # land on whatever output state the channel is in. The box quotes
         # the output state and the waveform read from the generator just
         # now, not the Signal Gen tab's widgets. Enter = No.
+        # A Signal Gen tab command in flight (an Output ON, say) could land
+        # right after the read below, so the box would quote a state that
+        # is already gone (#521 review): held off, as the #65 sweep is.
+        if 'sg-io' in self._bg_busy:
+            messagebox.showinfo(
+                "Stepped capture",
+                "A Signal Gen tab command (Apply, Output, Fire or Read "
+                "Instrument) is still being sent. The box would quote the "
+                "channel from before it lands. It finishes by itself, "
+                "usually within seconds; press Run sweep again then.")
+            return
         sg = self.sg
         outp, bswv, err = cam_step_read(sg, ch)
         if not messagebox.askyesno(
@@ -12178,6 +12247,14 @@ class InstrumentControlGUI:
                 "again.")
             return
         if self._sg_sweep_locked(ch):
+            return
+        if 'sg-io' in self._bg_busy:
+            messagebox.showinfo(
+                "Stepped capture",
+                "A Signal Gen tab command (Apply, Output, Fire or Read "
+                "Instrument) is still being sent. The box would quote the "
+                "channel from before it lands. It finishes by itself, "
+                "usually within seconds; press Run sweep again then.")
             return
         if self._cam_worker_alive():
             messagebox.showinfo("Stepped capture",
@@ -12241,7 +12318,8 @@ class InstrumentControlGUI:
 
         Once it has tried to write a level, it ends by zeroing CH`ch`, done,
         Stop or error alike (#521): 0 V, then output OFF, the two writes
-        ■ Abort makes, under one hold of the SG's I/O lock. An amplitude
+        ■ Abort makes, then OFF read back, under one hold of the SG's I/O
+        lock. An amplitude
         sweep gets the output OFF only: its offset is the operator's, and
         the level it stepped is the amplitude. Before that it used to leave
         the last level on the channel (5 kV by default with the output ON),
@@ -12322,6 +12400,18 @@ class InstrumentControlGUI:
                         sg.set_output(ch, False)
                     except Exception as e:
                         errors.append(f"output OFF: {e}")
+                    if not errors:
+                        # OFF is believed only when it is read back, as
+                        # the #65 sweep does (a wedged 4055B can take a
+                        # write and do nothing): the OUTP? every connect
+                        # makes, drained and echo-checked
+                        try:
+                            sg._drain()
+                            if sg.get_output_dict(
+                                    ch, check_echo=True).get('state'):
+                                errors.append("output still reads ON")
+                        except Exception as e:
+                            errors.append(f"OFF not read back: {e}")
                 finally:
                     if lock is not None:
                         lock.release()

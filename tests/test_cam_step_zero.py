@@ -69,6 +69,8 @@ class _SG:
         self.hold = None
         self.held = _threading.Event()
         self.read_error = None
+        self.on_write = None         # called as on_write(call, channel, args)
+        self.stuck_on = False        # OUTP? keeps reading ON (wedged box)
 
     def _check(self, name):
         if self.closed:
@@ -84,6 +86,8 @@ class _SG:
         with lock:
             self._check(name)
             self.writes.append((name, channel, args, owned))
+        if self.on_write is not None:
+            self.on_write(name, channel, args)
 
     def set_basic_wave(self, channel, **params):
         if self.hold is not None:
@@ -111,14 +115,19 @@ class _SG:
     def get_output_dict(self, channel, check_echo=False):
         self.reads.append(('OUTP?', channel, check_echo,
                            gui._io_lock(self)._is_owned()))
+        if self.closed:
+            raise IOError('VI_ERROR_INV_OBJECT (session closed)')
         if self.read_error is not None:
             raise self.read_error
-        return {'state': self.state[channel], 'load': self.load,
+        return {'state': self.state[channel] or self.stuck_on,
+                'load': self.load,
                 'polarity': 'NOR'}
 
     def get_basic_wave_dict(self, channel, check_echo=False):
         self.reads.append(('BSWV?', channel, check_echo,
                            gui._io_lock(self)._is_owned()))
+        if isinstance(self.bswv, Exception):
+            raise self.bswv
         return dict(self.bswv)
 
     def go_local(self):
@@ -268,6 +277,14 @@ def test_the_peak_follows_the_waveform_read():
     msg = T_(1, 'OFST', [3.0], {'state': False, 'load': '50'},
              {'WVTP': 'DC'})
     assert "Load is set to 50 ohm" in msg and "High-Z" in msg, msg
+    # into the Trek's high impedance a 50 ohm setting doubles: 6 kV
+    assert "up to 6 kV at the DEA" in msg and "2 times" in msg, msg
+    msg = T_(1, 'OFST', [3.0], {'state': False, 'load': '1000'},
+             {'WVTP': 'DC'})
+    assert "up to 3.15 kV" in msg and "1.05 times" in msg, msg
+    msg = T_(1, 'OFST', [3.0], {'state': False, 'load': 'ODD'},
+             {'WVTP': 'DC'})
+    assert "at least 3 kV" in msg and "not a number of ohms" in msg, msg
     assert "set to 0 V and its output switched OFF" in msg, msg
 
 
@@ -333,8 +350,12 @@ def test_a_finished_sweep_ends_at_0v_and_output_off():
         # worker; the level writes take only the driver's own
         assert [w[3] for w in app.sg.writes] == [False, False, True, True],             app.sg.writes
         assert app.sg.offset[1] == 0.0 and app.sg.state[1] is False
+        # OFF read back after the writes, drained, echo-checked, locked
+        assert [r[0] for r in app.sg.reads[-2:]] == ['drain', 'OUTP?']
+        assert app.sg.reads[-1][2] is True and app.sg.reads[-1][3] is True
         text = app.cam_seq_status.text
         assert text.startswith("Capture complete: 2 shots"), text
+        assert "(read back)" in text, text
         assert "SG CH1 set to 0 V, output OFF" in text, text
         assert app.status_bar.text == text
         assert mb.titles() == [CAM_Q], mb.calls
@@ -573,6 +594,155 @@ def test_close_with_no_sweep_running_holds_no_lock_past_its_writes():
     lock = gui._io_lock(sg)
     assert not lock._is_owned()
     assert seen == [False, False], seen
+
+
+# --------------------------------------------------------------------------
+# Adversarial review (#521): the alarm paths, a Signal Gen command in
+# flight, Restart and Update during a sweep
+# --------------------------------------------------------------------------
+
+def test_a_dead_link_fails_the_level_and_the_zero_and_raises_the_alarm():
+    """The likeliest real alarm: the level write fails, then the zero
+    does too. It ends in an error event that says NOT zeroed, and a box."""
+    mb = T._MB({CAM_Q: True})
+    with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
+        sg = _SG(state=True)
+        app = _App(tmp, sg=sg)
+        sg.fail = {'set_basic_wave', 'set_offset', 'set_output'}
+        _start(app, levels='2')
+        _finish(app)
+        assert sg.writes == [], sg.writes
+        assert [c for c in sg.calls] == ['set_basic_wave', 'set_offset',
+                                         'set_output'], sg.calls
+        text = app.cam_seq_status.text
+        assert text.startswith("Capture failed:"), text
+        assert "SG CH1 NOT zeroed" in text, text
+        assert mb.titles('showerror') == [gui.CAM_STEP_NOT_ZEROED], mb.calls
+
+
+def test_an_output_that_still_reads_on_or_cannot_be_read_is_not_zeroed():
+    for setup, says in (
+            (lambda sg: setattr(sg, 'stuck_on', True), "still reads ON"),
+            (lambda sg: setattr(sg, 'read_error', IOError('VI_ERROR_TMO')),
+             "OFF not read back")):
+        mb = T._MB({CAM_Q: True})
+        with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
+            sg = _SG(state=False)
+            app = _App(tmp, sg=sg)
+            sg.on_write = (lambda call, ch, args, sg=sg, setup=setup:
+                           setup(sg) if call == 'set_basic_wave' else None)
+            _start(app, levels='2')
+            _finish(app)
+            assert _calls(sg)[-2:] == ZERO_1, sg.writes
+            text = app.cam_seq_status.text
+            assert "NOT zeroed" in text and says in text, text
+            assert mb.titles('showerror') == [gui.CAM_STEP_NOT_ZEROED]
+
+
+def test_an_sg_disconnected_mid_sweep_raises_the_alarm():
+    mb = T._MB({CAM_Q: True})
+    with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
+        app = _App(tmp)
+        _start(app, levels='1 2', dwell='30')
+        assert T._wait_for(lambda: app.sg.writes), "sweep never wrote"
+        first = app.sg
+        app.sg = None                       # Reconnect drops the handle
+        app.cam_toggle_sequence()
+        _finish(app)
+        assert _calls(first) == [('set_basic_wave', 1, ({'OFST': 1.0},))]
+        assert "the generator is disconnected" in app.cam_seq_status.text
+        assert mb.titles('showerror') == [gui.CAM_STEP_NOT_ZEROED]
+
+
+def test_a_live_claim_after_the_last_level_is_left_to_the_run():
+    mb = T._MB({CAM_Q: True})
+    with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
+        app = _App(tmp)
+
+        def claim(call, ch, args):
+            if call == 'set_basic_wave' and args[0] == {'OFST': 2.0}:
+                app._sldea_live_ch = 1      # lands after the last check
+        app.sg.on_write = claim
+        _start(app, levels='1 2')
+        _finish(app)
+        assert [c[0] for c in _calls(app.sg)] == ['set_basic_wave'] * 2
+        assert "left to the LIVE SLDEA run" in app.cam_seq_status.text
+        assert mb.titles('showerror') == []
+
+
+def test_a_failed_bswv_read_gives_a_lower_bound():
+    mb = T._MB({CAM_Q: False})
+    with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
+        app = _App(tmp, sg=_SG(state=True, bswv=ValueError('stale')))
+        _start(app, levels='0 4')
+        msg = mb.message(CAM_Q)
+        assert "CH1 output is ON (read now)" in msg, msg
+        assert "at least 4 kV" in msg and "waveform could not be read" in msg
+
+
+def test_a_signal_gen_command_in_flight_holds_the_sweep_off():
+    """Before the read, and again after Yes: an Output ON still being sent
+    would land after the read the box quotes."""
+    mb = T._MB({CAM_Q: True})
+    with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
+        app = _App(tmp)
+        app._bg_busy.add('sg-io')
+        _start(app)
+        assert mb.titles() == ['Stepped capture'], mb.calls
+        assert 'still being sent' in mb.message('Stepped capture')
+        assert app.sg.reads == [] and app.cam_seq_thread is None
+    mb = T._MB({CAM_Q: True})
+    with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
+        app = _App(tmp)
+        real = mb.askyesno
+
+        def ask(title, message, **kw):
+            app._bg_busy.add('sg-io')       # an Output click under the box
+            return real(title, message, **kw)
+        mb.askyesno = ask
+        _start(app)
+        assert mb.titles() == [CAM_Q, 'Stepped capture'], mb.calls
+        assert app.cam_seq_thread is None and app.sg.writes == []
+        assert app.events == []
+
+
+def test_restart_and_update_are_refused_while_a_sweep_lives():
+    for action in ('restart', 'update'):
+        mb = T._MB()
+        with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
+            app = _App(tmp)
+            T._busy(app, 'sweep', ch=1, running=False, alive=True)
+            assert gui.cam_sweep_blocks(app, action) is True
+            [title] = mb.titles('showwarning')
+            assert 'stepped capture running' in title, title
+            assert 'SG CH1' in mb.message(title)
+            # a timed capture, or a sweep worker that has ended, does not
+            T._busy(app, 'timed', running=True, alive=True)
+            assert gui.cam_sweep_blocks(app, action) is False
+            T._busy(app, 'sweep', ch=1, running=False, alive=False)
+            assert gui.cam_sweep_blocks(app, action) is False
+
+
+def test_restart_and_update_ask_the_stepped_capture():
+    """Pinned on the source, as the restart guard suite's stub app has no
+    Webcam tab: each entry point asks cam_sweep_blocks in a top-level
+    `if ...: return` before it does anything else past the SG sweep's."""
+    import ast
+    import inspect
+    import textwrap
+    for fn in (G._restart_app, G.open_update_software):
+        tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+        body = tree.body[0].body
+        names = []
+        for stmt in body:
+            if (isinstance(stmt, ast.If) and isinstance(stmt.test, ast.Call)
+                    and isinstance(stmt.body[-1], ast.Return)):
+                f = stmt.test.func
+                names.append(f.attr if isinstance(f, ast.Attribute)
+                             else getattr(f, 'id', None))
+        assert 'cam_sweep_blocks' in names, (fn.__name__, names)
+        assert (names.index('cam_sweep_blocks')
+                == names.index('_sg_sweep_blocks') + 1), (fn.__name__, names)
 
 
 def _run():

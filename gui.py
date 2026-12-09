@@ -716,6 +716,18 @@ def cam_step_read(sg, ch):
     return outp, bswv, error
 
 
+def cam_step_reads_off(outp):
+    """True only when an OUTP? read says OFF. PR #538 adds 'token', the
+    state word as parsed, to get_output_dict, and there any reply that is
+    not ON reads state False: only a token of exactly 'OFF' is OFF. On
+    main, with no token, state False is OFF (the driver's existing parse).
+    A module function, so the stub apps need nothing new."""
+    if not isinstance(outp, dict) or outp.get('state'):
+        return False
+    token = outp.get('token')
+    return token is None or str(token).upper() == 'OFF'
+
+
 def _cam_step_num(values, key):
     """A finite number the driver parsed out of a read, else None."""
     v = values.get(key) if isinstance(values, dict) else None
@@ -757,14 +769,22 @@ def cam_step_text(ch, key, values, outp, bswv, error=None):
     # (R + 50) / R times higher, assuming the usual 50 ohm output impedance
     # (not bench-checked on the 4055B): twice the level for 50 ohm.
     load = outp.get('load') if isinstance(outp, dict) else None
+    # A read with no Load in it (PR #538 makes get_output_dict give None
+    # for a missing or malformed LOAD; on main it is always a string) is
+    # not High-Z: a 50 ohm setting would double the level into the Trek,
+    # so the peak cannot be bounded and the box says so (fail closed)
+    load_unread = not load            # no read at all included
     factor = 1.0
-    if load and load != 'HZ':
+    if load_unread:
+        factor = None
+    elif load and load != 'HZ':
         try:
             r = float(load)
             factor = (r + 50.0) / r if r > 0 and math.isfinite(r) else None
         except (TypeError, ValueError):
             factor = None
     peak = floor = why = None
+    shown = False                     # a figure with the Load rise in it
     if not wave:
         floor = vmax if ofst else vmax / 2
         why = "its waveform could not be read"
@@ -784,9 +804,16 @@ def cam_step_text(ch, key, values, outp, bswv, error=None):
     else:
         floor, why = vmax / 2, "its offset could not be read"
     if peak is not None and factor is None:
-        floor, why = peak, f"the Load setting ({load}) is not a number of ohms"
+        floor, why = peak, (
+            "its Load setting could not be read" if load_unread else
+            f"the Load setting ({load}) is not a number of ohms")
         peak = None
+    elif floor is not None and factor is not None:
+        # a lower bound is still one with a known Load's rise in it, and
+        # leaving it out would understate it by up to 2x at 50 ohm
+        floor *= factor
     if peak is not None:
+        shown = True
         head += (f" If CH{ch} feeds the Trek, that is up to "
                  f"{peak * factor + 0.0:g} kV at the DEA"
                  + (f" (see the Load note below)." if factor != 1.0
@@ -795,6 +822,7 @@ def cam_step_text(ch, key, values, outp, bswv, error=None):
         head += (f" If CH{ch} feeds the Trek, that is at least "
                  f"{floor + 0.0:g} kV at the DEA. The full peak is unknown: "
                  f"{why}. Check the generator's front panel.")
+        shown = factor is not None
     else:
         head += (f" The peak at the DEA is unknown: {why}. Check the "
                  f"generator's front panel.")
@@ -823,18 +851,32 @@ def cam_step_text(ch, key, values, outp, bswv, error=None):
     elif outp.get('state') is True:
         parts.append(f"CH{ch} output is ON (read now): each level reaches "
                      f"the output as it is written.")
-    else:
+    elif cam_step_reads_off(outp):
         parts.append(f"CH{ch} output is OFF (read now).")
+    else:
+        token = str(outp.get('token'))[:20]
+        parts.append(f"CH{ch} output state read now is neither ON nor OFF "
+                     f"(its state word was {token!r}). Treat it as ON. The "
+                     f"read-back at the end of the sweep will likely report "
+                     f"NOT zeroed too.")
     if load and load != 'HZ':
         parts.append(
             f"CH{ch} Load is set to {load} ohm, so the generator sets each "
             f"level for that load. Into the Trek's high-impedance input the "
             f"level is higher: "
             + (f"{factor:.3g} times the set level, assuming the usual 50 ohm "
-               f"output impedance (not bench-checked on this generator), "
-               f"which the peak above includes." if factor is not None
-               else "by how much is unknown.")
+               f"output impedance (not bench-checked on this generator)"
+               + (", which the figure above includes." if shown else
+                  "; the peak is unknown anyway.")
+               if factor is not None else "by how much is unknown.")
             + f" Set Load to {SG_LOAD_HIGHZ} first.")
+    elif load_unread:
+        parts.append(
+            f"CH{ch} Load setting could not be read now. If it is set to a "
+            f"resistance, the generator sets each level for that load, and "
+            f"into the Trek's high-impedance input the level is higher "
+            f"(twice the set level for 50 ohm). Set Load to {SG_LOAD_HIGHZ} "
+            f"first.")
     if ofst:
         parts.append(f"When the sweep ends (done, Stop or an error), CH{ch} "
                      f"is set to 0 V and its output switched OFF.")
@@ -12514,9 +12556,15 @@ class InstrumentControlGUI:
                         # (adversarial pass on 810826c)
                         try:
                             for _ in range(2):
-                                if sg.get_output_dict(
-                                        ch, check_echo=True).get('state'):
+                                got = sg.get_output_dict(ch, check_echo=True)
+                                if got.get('state'):
                                     errors.append("output still reads ON")
+                                    break
+                                if not cam_step_reads_off(got):
+                                    # PR #538's token: not exactly OFF
+                                    errors.append(
+                                        f"output reads neither ON nor OFF "
+                                        f"({str(got.get('token'))[:20]!r})")
                                     break
                         except Exception as e:
                             errors.append(f"OFF not read back: {e}")

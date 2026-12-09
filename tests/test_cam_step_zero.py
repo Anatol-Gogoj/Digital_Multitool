@@ -73,6 +73,7 @@ class _SG:
         self.read_error = None
         self.on_write = None         # called as on_write(call, channel, args)
         self.stuck_on = False        # OUTP? keeps reading ON (wedged box)
+        self.token = None            # PR #538's state word, when set
         self.swallow_amp = False     # an AMP write is taken and does nothing
         self.stale = []              # OUTP? states answered before the real
 
@@ -129,9 +130,13 @@ class _SG:
         if self.stale:               # a late reply to an earlier OUTP?
             return {'state': self.stale.pop(0), 'load': self.load,
                     'polarity': 'NOR'}
-        return {'state': self.state[channel] or self.stuck_on,
-                'load': self.load,
-                'polarity': 'NOR'}
+        out = {'state': self.state[channel] or self.stuck_on,
+               'load': self.load,
+               'polarity': 'NOR'}
+        if self.token is not None:   # as PR #538's driver reports it
+            out['token'] = self.token
+            out['state'] = self.token == 'ON'
+        return out
 
     def get_basic_wave_dict(self, channel, check_echo=False):
         self.reads.append(('BSWV?', channel, check_echo,
@@ -321,6 +326,31 @@ def test_the_peak_follows_the_waveform_read():
     msg = T_(1, 'OFST', [3.0], {'state': False, 'load': 'ODD'},
              {'WVTP': 'DC'})
     assert "at least 3 kV" in msg and "not a number of ohms" in msg, msg
+    # a lower bound includes a known Load's rise: 50 ohm and the waveform
+    # unread is at least 6 kV, not 3
+    msg = T_(1, 'OFST', [3.0], {'state': False, 'load': '50'}, None)
+    assert "at least 6 kV" in msg, msg
+    assert "which the figure above includes" in msg, msg
+    msg = T_(1, 'OFST', [3.0], {'state': False, 'load': '50'},
+             {'WVTP': 'NOISE'})
+    assert "peak at the DEA is unknown" in msg, msg
+    assert "the peak is unknown anyway" in msg, msg
+    assert "figure above includes" not in msg, msg
+    # no read at all: the Load is not High-Z either
+    msg = T_(1, 'OFST', [3.0], None, {'WVTP': 'DC'})
+    assert "up to" not in msg and "at least 3 kV" in msg, msg
+    # a Load that could not be read (PR #538 gives None for a missing or
+    # malformed LOAD) is not High-Z: no peak, only a lower bound
+    for outp in ({'state': False, 'load': None, 'polarity': None},
+                 {'state': True}):
+        msg = T_(1, 'OFST', [3.0], outp, {'WVTP': 'DC'})
+        assert "up to" not in msg, msg
+        assert "at least 3 kV" in msg, msg
+        assert "its Load setting could not be read" in msg, msg
+        assert "Load setting could not be read now" in msg, msg
+        assert "Set Load to High-Z first" in msg, msg
+        # the output state is still quoted as read
+        assert ("output is ON (read now)" in msg) is bool(outp['state'])
     assert "set to 0 V and its output switched OFF" in msg, msg
 
 
@@ -859,6 +889,58 @@ def test_an_output_that_still_reads_on_or_cannot_be_read_is_not_zeroed():
             text = app.cam_seq_status.text
             assert "NOT zeroed" in text and says in text, text
             assert mb.titles('showerror') == [gui.CAM_STEP_NOT_ZEROED]
+
+
+def test_only_an_exact_off_state_word_is_off():
+    """PR #538 reads any OUTP? reply that is not ON as state False and
+    reports the state word as 'token'. The box and the zero's read-back
+    take OFF only from a token of exactly OFF; without a token (main),
+    state False is OFF as before."""
+    R = gui.cam_step_reads_off
+    assert R({'state': False}) is True                      # main
+    assert R({'state': False, 'token': 'OFF'}) is True
+    assert R({'state': False, 'token': ''}) is False
+    assert R({'state': False, 'token': 'C1:OUTP'}) is False
+    assert R({'state': True, 'token': 'ON'}) is False
+    assert R(None) is False
+    # the box: an odd state word is not quoted as OFF
+    mb = T._MB({CAM_Q: False})
+    with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
+        sg = _SG(state=False)
+        sg.token = 'C1:OUTP'
+        app = _App(tmp, sg=sg)
+        _start(app, levels='0 2')
+        msg = mb.message(CAM_Q)
+        assert "OFF (read now)" not in msg, msg
+        assert "neither ON nor OFF" in msg and "Treat it as ON" in msg, msg
+        assert "state word was 'C1:OUTP'" in msg, msg
+        assert "report NOT zeroed too" in msg, msg
+    # the zero: an odd state word after the OFF write raises the alarm
+    mb = T._MB({CAM_Q: True})
+    with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
+        sg = _SG(state=True)
+        app = _App(tmp, sg=sg)
+        sg.on_write = (lambda call, ch, args, sg=sg:
+                       setattr(sg, 'token', '') if call == 'set_output'
+                       else None)
+        _start(app, levels='2')
+        _finish(app)
+        text = app.cam_seq_status.text
+        assert "NOT zeroed" in text and "neither ON nor OFF" in text, text
+        assert mb.titles('showerror') == [gui.CAM_STEP_NOT_ZEROED]
+        assert app.buttons == [(1, True)], app.buttons
+    # ...and a clean OFF token is believed
+    mb = T._MB({CAM_Q: True})
+    with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
+        sg = _SG(state=True)
+        app = _App(tmp, sg=sg)
+        sg.on_write = (lambda call, ch, args, sg=sg:
+                       setattr(sg, 'token', 'OFF') if call == 'set_output'
+                       else None)
+        _start(app, levels='2')
+        _finish(app)
+        assert "set to 0 V, output OFF" in app.cam_seq_status.text
+        assert mb.titles('showerror') == []
 
 
 def test_a_stale_off_reply_is_not_taken_as_the_zeros_read_back():

@@ -295,7 +295,8 @@ def test_a_dry_start_on_a_reply_with_no_state_word_is_refused():
         _assert_refused(app, mb)
         msg = mb.message(BUSY)
         assert "not ON or OFF" in msg, msg
-        assert not any('checked: output OFF' in l for l in app.lines),             app.lines
+        assert not any('checked: output OFF' in l for l in app.lines), \
+            app.lines
         assert app.sg.writes == [], app.sg.writes
 
 

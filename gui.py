@@ -800,15 +800,17 @@ def cam_step_text(ch, key, values, outp, bswv, error=None):
                  f"generator's front panel.")
     parts = [head]
     if outp is None and isinstance(error, ValueError) and \
-            f"C{ch}:BSWV?" in str(error):
-        # cam_step_read: BSWV? got another query's reply, so the OUTP?
-        # before it was one reply behind; quoting that reply would show an
-        # ON or OFF in the sentence that says the state is unknown
+            "got a reply that is not its own" in str(error):
+        # An echo check refused a reply (OUTP?'s own, or BSWV?'s, which
+        # makes the OUTP? before it one reply behind): quoting that reply
+        # would show an ON or OFF in the sentence that says the state is
+        # unknown
         parts.append(f"CH{ch} output state could not be read now: the "
                      f"generator's replies are out of step (a reply to an "
-                     f"earlier query came late). Treat it as ON. The "
-                     f"read-back at the end of the sweep will likely fail "
-                     f"too and report NOT zeroed.")
+                     f"earlier query came late). Treat it as ON."
+                     + (" The read-back at the end of the sweep will likely "
+                        "fail too and report NOT zeroed."
+                        if f"C{ch}:BSWV?" in str(error) else ""))
     elif outp is None:
         err = (f"{type(error).__name__}: {error}" if error is not None
                else "no reply")
@@ -887,14 +889,20 @@ def cam_step_panel(app, ch, off):
     reading the app with getattr, so stub apps need nothing new."""
     if off is None:
         return
-    # A Signal Gen tab command still in flight (an Output ON queued behind
-    # the zero's lock hold) can land after the zero and set the panel when
+    # A Signal Gen tab command started during the sweep (an Output ON
+    # queued behind the zero's lock hold, or one run in the gap before the
+    # amplitude's read-back) can land after the zero and set the panel when
     # it finishes; a confirmed OFF would overwrite that with the older
-    # state (adversarial pass on 810826c). A zero NOT confirmed always
-    # shows ON: the command in flight may be a Fire, the other channel's,
-    # or fail, and none of those set this channel's panel (adversarial
-    # pass on 0922994). ON is the safe direction.
-    if off and 'sg-io' in (getattr(app, '_bg_busy', None) or ()):
+    # state (adversarial passes on 810826c and 505ef0c). So a confirmed
+    # OFF is drawn only when no Signal Gen command is in flight and none
+    # started since the sweep did; otherwise that command's own finish
+    # draws the panel, at worst ON over an OFF output. A zero NOT confirmed
+    # always shows ON: the command may be a Fire, the other channel's, or
+    # fail, and none of those set this channel's panel (adversarial pass
+    # on 0922994). ON is the safe direction.
+    if off and ('sg-io' in (getattr(app, '_bg_busy', None) or ())
+                or getattr(app, '_sg_io_starts', 0)
+                != getattr(app, '_cam_seq_sg_starts', 0)):
         return
     widgets = (getattr(app, 'sg_channel_widgets', None) or {}).get(ch)
     if widgets is None:
@@ -1584,6 +1592,11 @@ class InstrumentControlGUI:
                              "operation...")
                 return False
             self._bg_busy.add(busy)
+            if busy == 'sg-io':
+                # Counted for the Webcam stepped capture (#521): a Signal
+                # Gen command started during a sweep sets the panel when it
+                # finishes, so the sweep's zero must not draw over it
+                self._sg_io_starts = getattr(self, '_sg_io_starts', 0) + 1
 
         def runner():
             result, error = None, None
@@ -12376,6 +12389,9 @@ class InstrumentControlGUI:
         save_prefix = self.cam_prefix_var.get().strip() or 'cap'
         # the amplitude the box quoted, set back when an amplitude sweep ends
         pre_amp = _cam_step_num(bswv, 'AMP') if key == 'AMP' else None
+        # Signal Gen commands started so far: cam_step_panel leaves the
+        # panel to any started after this
+        self._cam_seq_sg_starts = getattr(self, '_sg_io_starts', 0)
         self.cam_seq_thread = threading.Thread(
             target=self._cam_seq_worker,
             args=(ch, key, values, dwell, csv_path, save_dir, save_prefix,

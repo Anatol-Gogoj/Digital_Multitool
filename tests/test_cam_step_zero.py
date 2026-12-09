@@ -271,11 +271,12 @@ def test_a_read_that_fails_says_so_and_says_treat_it_as_on():
     mb = T._MB({CAM_Q: False})
     with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
         sg = _SG()
-        sg.read_error = ValueError("C1:OUTP? got a reply that is not its own")
+        sg.read_error = TimeoutError("VI_ERROR_TMO")
         app = _App(tmp, sg=sg)
         _start(app, levels='0 2.5')
         msg = mb.message(CAM_Q)
-        assert "could not be read now (ValueError" in msg, msg
+        assert "could not be read now (TimeoutError: VI_ERROR_TMO)" in msg, \
+            msg
         assert "Treat it as ON" in msg, msg
         # BSWV? is not asked after a failed OUTP?: a lower bound only
         assert "at least 2.5 kV" in msg and "front panel" in msg, msg
@@ -462,9 +463,9 @@ def test_a_failed_first_write_still_zeroes():
 
 def test_an_amplitude_sweep_ends_output_off_then_its_amplitude_back():
     """Owner's decision on the PR #544 review: output OFF, OFF read back,
-    then the amplitude the box read set back with the same BSWV AMP write,
-    all under the worker's one lock hold. No 0 V: the offset is the
-    operator's."""
+    then the amplitude the box read set back with the same BSWV AMP write
+    under the zero's lock hold, then read back under the SG's I/O lock
+    after the settle. No 0 V: the offset is the operator's."""
     mb = T._MB({CAM_Q: True})
     with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
         app = _App(tmp, sg=_SG(state=True, bswv={'WVTP': 'SINE',
@@ -479,7 +480,8 @@ def test_an_amplitude_sweep_ends_output_off_then_its_amplitude_back():
         # the zero's writes under the worker's lock hold
         assert [w[3] for w in app.sg.writes[2:]] == [True, True]
         # the amplitude goes back only after OFF was read back (twice), and
-        # is itself read back, echo-checked, under the same hold
+        # is itself read back, echo-checked, under the SG's I/O lock after
+        # the settle
         kinds = [r[0] for r in app.sg.reads]
         assert kinds == ['OUTP?', 'BSWV?', 'OUTP?', 'OUTP?', 'BSWV?'], kinds
         assert all(r[2] and r[3] for r in app.sg.reads), app.sg.reads
@@ -522,6 +524,55 @@ def test_the_amplitude_settle_is_outside_the_lock():
         assert sg.writes[-1][3] is True, sg.writes      # under the hold
         assert "amplitude set back to 0.5 Vpp (read back)" in \
             app.cam_seq_status.text
+
+
+def test_a_signal_gen_command_in_the_gap_keeps_its_panel():
+    """An Output ON run and finished on the Signal Gen tab in the gap
+    before the amplitude's read-back sets the panel ON; the zero's OFF,
+    read before it, must not draw over it."""
+    import types
+    real = gui.time
+    mb = T._MB({CAM_Q: True})
+    with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
+        sg = _SG(state=True, bswv={'WVTP': 'SINE', 'OFST': 0.0, 'AMP': 0.5})
+        app = _App(tmp, sg=sg)
+
+        def sleep(s):
+            if s == 0.2:
+                # the operator's Output ON, started and finished in the gap
+                app._sg_io_starts = getattr(app, '_sg_io_starts', 0) + 1
+                sg.set_output(1, True)
+                app.sg_channel_widgets[1]['output'].set(True)
+            real.sleep(s)
+        gui.time = types.SimpleNamespace(sleep=sleep,
+                                         monotonic=real.monotonic)
+        try:
+            _start(app, levels='1', param='Amplitude (Vpp)')
+            _finish(app)
+        finally:
+            gui.time = real
+        assert sg.state[1] is True
+        assert app.sg_channel_widgets[1]['output'].get() is True
+        assert app.buttons == [], app.buttons
+
+
+def test_signal_gen_commands_are_counted_for_the_panel():
+    """_run_bg counts every 'sg-io' start, which the stepped capture
+    compares against its start's snapshot."""
+    mb = T._MB()
+    with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
+        app = _App(tmp)
+        app.root.after = lambda ms, fn, *a: app.root.pending.append((fn, a))
+        before = getattr(app, '_sg_io_starts', 0)
+        done = []
+        assert G._run_bg(app, lambda: None, lambda r, e: done.append(e),
+                         busy='sg-io')
+        assert _pump(app, lambda: bool(done))
+        assert app._sg_io_starts == before + 1
+        G._run_bg(app, lambda: None, lambda r, e: done.append(e),
+                  busy='scope-io')
+        assert _pump(app, lambda: len(done) == 2)
+        assert app._sg_io_starts == before + 1
 
 
 def test_an_amplitude_not_set_back_says_it_is_still_staged():
@@ -918,6 +969,19 @@ def test_a_bswv_reply_that_is_not_its_own_makes_the_state_unknown():
         assert "C1:OUTP" not in msg, msg       # no ON/OFF quoted beside it
         assert "Treat it as ON" in msg, msg
         assert "report NOT zeroed" in msg, msg
+    # an OUTP? that answers for another query: the same, minus the
+    # end-of-sweep warning (the zero's double read covers that case)
+    mb = T._MB({CAM_Q: False})
+    with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
+        sg = _SG(state=False)
+        sg.read_error = ValueError("C1:OUTP? got a reply that is not its "
+                                   "own: 'C2:OUTP ON,LOAD,HZ,PLRT,NOR'")
+        app = _App(tmp, sg=sg)
+        _start(app, levels='0 4')
+        msg = mb.message(CAM_Q)
+        assert "replies are out of step" in msg, msg
+        assert "OUTP ON" not in msg and "Treat it as ON" in msg, msg
+        assert "report NOT zeroed" not in msg, msg
 
 
 def test_a_signal_gen_command_in_flight_holds_the_sweep_off():

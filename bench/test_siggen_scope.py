@@ -165,7 +165,7 @@ def main(argv=None):
                 args.sg, f"this self-test switches the output ON, wired to "
                          f"scope CH{args.scope}.", peak_v=plan_peak()):
             return guard.EXIT_NOT_CONFIRMED
-        restore = guard.arm()
+        restore = guard.arm(sg, args.sg)
         # A known start: nothing on until the first case asks for it.
         sg.set_output(args.sg, False)
         # Match the scope's 1 MOhm input so set Vpp == observed Vpp.
@@ -175,11 +175,10 @@ def main(argv=None):
             if run_case(sg, scope, args.sg, args.scope, label, wave, freq, amp, offset):
                 passed += 1
     except KeyboardInterrupt:
-        print("\nStopped (Ctrl+C or a stop signal)."
-              + ("" if restore else " Nothing was sent to the SG."))
+        print(guard.stopped_text(args.sg, restore is not None))
         rc = guard.EXIT_CTRL_C
     finally:
-        if restore is not None:
+        if restore is not None or guard.armed(sg):
             zeroed = guard.disarm(sg, args.sg, restore)
         sg.close()
         if scope is not None:
@@ -192,4 +191,4 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(guard.run_main(main))

@@ -111,6 +111,9 @@ def run_case(sg, scope, sg_ch, scope_ch, label, samples):
     # Short buffer + TrueArb: play npts points at FREQ*npts Sa/s so the output
     # period is 1/FREQ. Avoids the 32 KB DDS upload that wedges USBTMC (#20).
     npts = sg.ARB_DEFAULT_POINTS
+    # Off before each upload: a stop that cuts an arb transfer short must
+    # not leave the previous arb playing.
+    sg.set_output(sg_ch, False)
     name = sg.upload_arb(sg_ch, label.split()[0], samples, points=npts,
                          freq_hz=FREQ, amp_vpp=AMP_VPP, offset_v=0.0)
     sg.select_arb(sg_ch, name)
@@ -229,7 +232,7 @@ def main(argv=None):
                              "sine and reads it back. It never switches the "
                              "output ON."):
                 return guard.EXIT_NOT_CONFIRMED
-            restore = guard.arm()
+            restore = guard.arm(sg, args.sg)
             sg.set_output(args.sg, False)
             readback_check(sg, args.sg)
             rc = 0
@@ -242,7 +245,7 @@ def main(argv=None):
                              f"{AMP_VPP} Vpp, wired to scope CH{args.scope}.",
                     peak_v=ARB_PEAK_BOUND):
                 return guard.EXIT_NOT_CONFIRMED
-            restore = guard.arm()
+            restore = guard.arm(sg, args.sg)
             # A known start: nothing on until the first arb is loaded.
             sg.set_output(args.sg, False)
             sg.set_load_polarity(args.sg, load='HZ', polarity='NOR')
@@ -251,11 +254,10 @@ def main(argv=None):
                 if run_case(sg, scope, args.sg, args.scope, label, samples):
                     passed += 1
     except KeyboardInterrupt:
-        print("\nStopped (Ctrl+C or a stop signal)."
-              + ("" if restore else " Nothing was sent to the SG."))
+        print(guard.stopped_text(args.sg, restore is not None))
         rc = guard.EXIT_CTRL_C
     finally:
-        if restore is not None:
+        if restore is not None or guard.armed(sg):
             zeroed = guard.disarm(sg, args.sg, restore)
         sg.close()
         if scope is not None:
@@ -268,4 +270,4 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(guard.run_main(main))

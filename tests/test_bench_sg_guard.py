@@ -102,6 +102,9 @@ class FakeSG:
         FakeSG.instances.append(self)
 
     def _rec(self, name, *args):
+        if self.closed:
+            FakeSG.log.append(('sg', name + '!closed') + args)
+            raise RuntimeError(f"{name} on a closed SG session")
         exc = FakeSG.fail.get(name)
         if exc is not None:
             if callable(exc) and not isinstance(exc, BaseException):
@@ -256,6 +259,7 @@ def rig(mod, answer='yes', env=None, fail=None, meas=None, interrupt_at=None):
         os.environ[guard.SG_ENV] = env
     old_sigint = signal.getsignal(signal.SIGINT)
     old_sigterm = signal.getsignal(signal.SIGTERM)
+    old_stop = guard._current(guard._STOP_SIGNALS)
     try:
         yield log
     finally:
@@ -266,10 +270,17 @@ def rig(mod, answer='yes', env=None, fail=None, meas=None, interrupt_at=None):
             os.environ.pop(guard.SG_ENV, None)
         else:
             os.environ[guard.SG_ENV] = old_env
-        assert signal.getsignal(signal.SIGINT) == old_sigint, \
-            "the guard left SIGINT changed"
-        assert signal.getsignal(signal.SIGTERM) == old_sigterm, \
-            "the guard left SIGTERM changed"
+        try:
+            assert signal.getsignal(signal.SIGINT) == old_sigint, \
+                "the guard left SIGINT changed"
+            assert signal.getsignal(signal.SIGTERM) == old_sigterm, \
+                "the guard left SIGTERM changed"
+            assert guard._current(guard._STOP_SIGNALS) == old_stop, \
+                "the guard left a stop handler changed"
+            assert guard._pending is None, "the guard left a channel armed"
+        finally:
+            guard._pending = None
+            guard._put_back(old_stop)
 
 
 def _quiet(fn, *a, **k):
@@ -296,6 +307,16 @@ def _assert_safe_order(log, ch):
     other = 2 if ch == 1 else 1
     touched = [w for w in writes if len(w) > 2 and w[2] == other]
     assert touched == [], f"the other channel was written: {touched}"
+
+
+def _assert_off_before_each_upload(log, ch):
+    """Each arb upload comes right after an output OFF on the channel, so
+    a stop that cuts a transfer short never leaves the last arb playing."""
+    writes = log.sg_writes()
+    ups = [i for i, w in enumerate(writes) if w[1] == 'upload_arb']
+    assert len(ups) > 1, writes
+    for i in ups:
+        assert writes[i - 1] == ('sg', 'set_output', ch, False), writes[i - 1]
 
 
 def _assert_nothing_sent(log):
@@ -535,6 +556,7 @@ def test_lan_pass_zeroes_after():
     assert FakeSG.instances[0].opened_with == LAN_RES
     # The bound, not AMP/2: arb scaling on the 4055B is not bench-verified.
     assert '2.00 V peak' in out
+    _assert_off_before_each_upload(log, 1)
 
 
 def test_lan_ctrl_c_at_prompt_sends_nothing():
@@ -554,6 +576,17 @@ def test_lan_exception_zeroes_after():
         else:
             raise AssertionError("the error was swallowed")
     _assert_safe_order(log, 2)
+
+
+def test_lan_not_zeroed_is_its_own_exit():
+    with tempfile.TemporaryDirectory() as d:
+        png = os.path.join(d, 'plot.png')
+        with rig(lan, env=LAN_RES, fail={'set_offset': OSError('gone')},
+                 meas=lambda n: {'freq': 1000.0, 'pk2pk': 2.0}) as log:
+            rc, out = _quiet(lan.main, ['--sg', '1', '--out', png])
+    assert rc == guard.EXIT_NOT_ZEROED, rc
+    assert 'NOT CONFIRMED ZEROED' in out
+    assert log.sg_writes()[-1] == ('sg', 'set_output', 1, False)
 
 
 def test_lan_ctrl_c_mid_run_zeroes_after():
@@ -608,6 +641,14 @@ def test_chained_ctrl_c_at_prompt_sends_nothing():
     _assert_nothing_sent(log)
 
 
+def test_chained_not_zeroed_is_its_own_exit():
+    with rig(chained, env=LAN_RES, fail={'set_offset': OSError('gone')}) as log:
+        rc, out = _quiet(chained.main, ['--sg', '2'])
+    assert rc == guard.EXIT_NOT_ZEROED, rc
+    assert 'NOT CONFIRMED ZEROED' in out
+    assert log.sg_writes()[-1] == ('sg', 'set_output', 2, False)
+
+
 def test_chained_ctrl_c_zeroes_after():
     with rig(chained, env=LAN_RES,
              fail={'select_arb': KeyboardInterrupt()}) as log:
@@ -643,6 +684,7 @@ def test_arbscope_pass_zeroes_after():
     _assert_safe_order(log, 1)
     assert min(_ons(log)) > log.prompt_index()
     assert '2.00 V peak' in out
+    _assert_off_before_each_upload(log, 1)
 
 
 def test_arbscope_usb_refusal_zeroes_after():
@@ -665,6 +707,16 @@ def test_arbscope_ctrl_c_mid_run_zeroes_after():
     assert rc == guard.EXIT_CTRL_C, rc
     _assert_safe_order(log, 2)
     assert _ons(log)
+
+
+def test_arbscope_not_zeroed_is_its_own_exit():
+    for extra in ([], ['--readback']):
+        with rig(arbscope, env=LAN_RES, meas=lambda n: dict(ARB_MEAS),
+                 fail={'set_offset': OSError('gone')}) as log:
+            rc, out = _quiet(arbscope.main, ['--sg', '1'] + extra)
+        assert rc == guard.EXIT_NOT_ZEROED, (extra, rc)
+        assert 'NOT CONFIRMED ZEROED' in out
+        assert log.sg_writes()[-1] == ('sg', 'set_output', 1, False)
 
 
 def test_arbscope_readback_never_switches_on_and_zeroes_after():
@@ -722,25 +774,99 @@ def test_real_sigterm_while_armed_zeroes():
 
 def test_arm_traps_and_disarm_restores():
     before = signal.getsignal(signal.SIGTERM)
+    before_int = signal.getsignal(signal.SIGINT)
     restore = guard.arm()
     try:
         assert signal.getsignal(signal.SIGTERM) is guard._raise_interrupt
+        assert signal.getsignal(signal.SIGINT) is guard._raise_interrupt
     finally:
         FakeSG.log = Log()
         FakeSG.fail = {}
         guard.disarm(FakeSG(), 1, restore, out=lambda s: None)
     assert signal.getsignal(signal.SIGTERM) == before
+    assert signal.getsignal(signal.SIGINT) == before_int
+
+
+def test_armed_handler_raises_once_then_ignores():
+    """A held Ctrl+C or a second kill: the first stop signal raises one
+    KeyboardInterrupt, every later one is ignored until disarm, so none
+    can escape the script's except or finally before the zeroing."""
+    before = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+    FakeSG.log = Log()
+    FakeSG.fail = {}
+    sg = FakeSG()
+    restore = guard.arm(sg, 2)
+    try:
+        assert guard._pending is not None
+        try:
+            signal.raise_signal(signal.SIGINT)
+        except KeyboardInterrupt:
+            pass
+        else:
+            raise AssertionError("the first Ctrl+C did not stop the run")
+        assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN
+        assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
+        # The second and third stop signals do nothing.
+        signal.raise_signal(signal.SIGINT)
+        signal.raise_signal(signal.SIGTERM)
+    finally:
+        zeroed = guard.disarm(sg, 2, restore, out=lambda s: None)
+    assert zeroed is True
+    assert FakeSG.log.sg_writes() == [('sg', 'set_offset', 2, 0.0),
+                                      ('sg', 'set_output', 2, False)]
+    assert guard._pending is None
+    for sig, old in before.items():
+        assert signal.getsignal(sig) == old, sig
+
+
+def test_run_main_zeroes_when_the_stop_lands_before_disarm():
+    """A real Ctrl+C that arrives in the script's finally before disarm()
+    is entered (a stop pressed as a pass ends) escapes main(); run_main
+    zeroes the channel. The second Ctrl+C, raised as run_main's own
+    disarm starts, is ignored."""
+    real = guard.disarm
+    calls = []
+
+    def late(sg, ch, restore, out=print, attempts=5):
+        calls.append(ch)
+        signal.raise_signal(signal.SIGINT)   # 1st raises, 2nd is ignored
+        return real(sg, ch, restore, out=out, attempts=attempts)
+
+    with rig(siggen, meas=_siggen_meas_follow_plan()) as log:
+        guard.disarm = late
+        try:
+            rc, out = _quiet(guard.run_main, siggen.main, ['--sg', '1'])
+        finally:
+            guard.disarm = real
+    assert rc == guard.EXIT_CTRL_C, (rc, out)
+    assert len(calls) == 2, calls
+    assert _ons(log), "the run never got as far as an output ON"
+    _assert_safe_order(log, 1)
+    assert 'Stopped' in out
+
+
+def test_run_main_passes_through():
+    assert guard.run_main(lambda argv: 7) == 7
+
+    def unarmed(argv):
+        raise KeyboardInterrupt
+    try:
+        guard.run_main(unarmed)
+    except KeyboardInterrupt:
+        pass
+    else:
+        raise AssertionError("an unarmed Ctrl+C was swallowed")
 
 
 def test_disarm_retries_an_interrupted_stop():
     real = guard.safe_stop
     calls = []
 
-    def flaky(sg, ch, out=print):
+    def flaky(sg, ch, out=print, **kw):
         calls.append(ch)
         if len(calls) == 1:
             raise KeyboardInterrupt      # landed before the shield
-        return real(sg, ch, out=out)
+        return real(sg, ch, out=out, **kw)
 
     FakeSG.log = Log()
     FakeSG.fail = {}
@@ -752,6 +878,57 @@ def test_disarm_retries_an_interrupted_stop():
     assert len(calls) == 2
     assert FakeSG.log.sg_writes() == [('sg', 'set_offset', 2, 0.0),
                                       ('sg', 'set_output', 2, False)]
+
+
+def test_disarm_that_never_zeroed_leaves_the_channel_pending():
+    """When every attempt is cut short, disarm() reports not zeroed and
+    keeps the record and the handlers, so run_main() can still zero."""
+    real = guard.safe_stop
+
+    def cut(sg, ch, out=print, **kw):
+        raise KeyboardInterrupt
+
+    before = guard._current(guard._STOP_SIGNALS)
+    FakeSG.log = Log()
+    FakeSG.fail = {}
+    sg = FakeSG()
+    restore = guard.arm(sg, 2)
+    guard.safe_stop = cut
+    try:
+        assert guard.disarm(sg, 2, restore, out=lambda s: None) is False
+        assert guard._pending is not None
+        assert signal.getsignal(signal.SIGINT) is guard._raise_interrupt
+    finally:
+        guard.safe_stop = real
+    try:
+        assert _quiet(guard.run_main, lambda argv: 0)[0] == 0
+        assert FakeSG.log.sg_writes() == [('sg', 'set_offset', 2, 0.0),
+                                          ('sg', 'set_output', 2, False)]
+        assert guard._current(guard._STOP_SIGNALS) == before
+    finally:
+        guard._pending = None
+        guard._put_back(before)
+
+
+def test_stop_while_disarm_restores_is_ignored():
+    """Between the zeroing and the old handlers coming back, a stop is
+    still ignored: it cannot escape disarm() and change the exit."""
+    before = guard._current(guard._STOP_SIGNALS)
+    FakeSG.log = Log()
+    FakeSG.fail = {}
+    sg = FakeSG()
+    real_restore = guard.arm(sg, 1)
+
+    def restore():
+        signal.raise_signal(signal.SIGINT)
+        real_restore()
+
+    try:
+        assert guard.disarm(sg, 1, restore, out=lambda s: None) is True
+    finally:
+        guard._pending = None
+        guard._put_back(before)
+    assert guard._current(guard._STOP_SIGNALS) == before
 
 
 def test_dead_terminal_cannot_stop_the_zeroing():
@@ -767,6 +944,197 @@ def test_dead_terminal_cannot_stop_the_zeroing():
     assert FakeSG.log.sg_writes()[-1] == ('sg', 'set_output', 1, False)
 
 
+# -- stops that land in the exit path, for every script ----------------------
+
+GUARDED = [
+    ('siggen', siggen, ['--sg', '1'], 1, None, lambda: _siggen_meas_follow_plan()),
+    ('lan', lan, ['--sg', '2'], 2, LAN_RES, lambda: (lambda n: {})),
+    ('chained', chained, ['--sg', '1'], 1, LAN_RES, lambda: None),
+    ('arbscope', arbscope, ['--sg', '2'], 2, LAN_RES,
+     lambda: (lambda n: dict(ARB_MEAS))),
+    ('arbscope --readback', arbscope, ['--sg', '1', '--readback'], 1, LAN_RES,
+     lambda: None),
+]
+
+
+def test_every_script_runs_through_run_main():
+    for name in ('test_siggen_scope', 'test_arb_scope', 'test_arb_scope_lan',
+                 'test_arb_chained'):
+        with open(os.path.join(BENCH, name + '.py'), encoding='utf-8') as f:
+            src = f.read()
+        tail = src[src.index("if __name__ == '__main__':"):]
+        assert 'sys.exit(guard.run_main(main))' in tail, name
+
+
+def test_stop_at_disarm_start_is_zeroed_by_run_main_for_every_script():
+    """A real Ctrl+C that lands in disarm() after its entry but before
+    safe_stop shields itself (the reviewer's probe: right after the
+    range() call) escapes main(); run_main still zeroes the channel."""
+    for label, mod, argv, ch, env, meas in GUARDED:
+        fired = []
+
+        def sneaky_range(n):
+            if not fired:
+                fired.append(n)
+                signal.raise_signal(signal.SIGINT)
+            return builtins.range(n)
+
+        with rig(mod, env=env, meas=meas()) as log:
+            guard.range = sneaky_range
+            try:
+                rc, out = _quiet(guard.run_main, mod.main, argv)
+            finally:
+                del guard.range
+        assert fired, label
+        assert rc == guard.EXIT_CTRL_C, (label, rc, out)
+        _assert_safe_order(log, ch)
+        assert 'Zeroing SG CH' in out, label
+
+
+def test_stop_inside_arm_puts_everything_back():
+    """A stop that lands while arm() installs its handlers re-raises with
+    every handler back and nothing pending (no SG write has gone out)."""
+    before = guard._current(guard._STOP_SIGNALS)
+    real = guard._swap_handlers
+
+    def interrupted(names, handler):
+        saved = real(names, handler)
+        if handler is guard._raise_interrupt:
+            signal.raise_signal(signal.SIGINT)
+        return saved
+
+    FakeSG.log = Log()
+    FakeSG.fail = {}
+    guard._swap_handlers = interrupted
+    try:
+        try:
+            guard.arm(FakeSG(), 1)
+        except KeyboardInterrupt:
+            pass
+        else:
+            raise AssertionError("the stop inside arm() was swallowed")
+    finally:
+        guard._swap_handlers = real
+    assert guard._pending is None
+    assert guard._current(guard._STOP_SIGNALS) == before
+    assert FakeSG.log.sg_writes() == []
+
+
+def test_run_main_zeroes_a_channel_left_pending_on_return():
+    """If disarm() never got a zeroing out, run_main still sends it, and the
+    exit says not zeroed only when that fails too."""
+    FakeSG.log = Log()
+    FakeSG.fail = {}
+    sg = FakeSG()
+
+    def main(argv):
+        guard.arm(sg, 2)
+        return 0                     # as if every disarm attempt was cut short
+
+    assert _quiet(guard.run_main, main)[0] == 0
+    assert FakeSG.log.sg_writes() == [('sg', 'set_offset', 2, 0.0),
+                                      ('sg', 'set_output', 2, False)]
+    assert guard._pending is None
+
+    def boom(argv):
+        guard.arm(sg, 1)
+        raise RuntimeError('driver error')
+
+    FakeSG.log = Log()
+    try:
+        _quiet(guard.run_main, boom)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("the error was swallowed")
+    assert FakeSG.log.sg_writes() == [('sg', 'set_offset', 1, 0.0),
+                                      ('sg', 'set_output', 1, False)]
+    assert guard._pending is None
+
+
+def test_stop_signal_set():
+    """SIGHUP and SIGTSTP do not exist on Windows, so the tuple itself is
+    checked here; the POSIX test below drives them on the bench PC."""
+    assert guard._STOP_SIGNALS == ('SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK',
+                                   'SIGTSTP'), guard._STOP_SIGNALS
+    assert 'SIGQUIT' not in guard._STOP_SIGNALS     # the way out of a hang
+
+
+def test_posix_sighup_and_sigtstp_while_armed_zero():
+    """A closed terminal (SIGHUP) or Ctrl+Z (SIGTSTP) mid-run ends the run
+    through the zeroing. Runs only where the signals exist (Linux)."""
+    for name in ('SIGHUP', 'SIGTSTP'):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+
+        class SigScope(FakeScope):
+            def get_all_measurements(self, ch, _sig=sig):
+                signal.raise_signal(_sig)
+                return {}
+
+        old = siggen.TekMSO24
+        with rig(siggen) as log:
+            siggen.TekMSO24 = SigScope
+            try:
+                rc, out = _quiet(siggen.main, ['--sg', '1'])
+            finally:
+                siggen.TekMSO24 = old
+        assert rc == guard.EXIT_CTRL_C, (name, rc)
+        assert _ons(log), name
+        _assert_safe_order(log, 1)
+
+
+def test_stop_between_arm_and_restore_assignment_still_zeroes():
+    """A stop that lands after arm() returns but before the script stores
+    its restore: the script's finally sees the SG armed and zeroes it
+    while the session is still open."""
+    real = guard.arm
+
+    def arm_then_stop(sg, ch):
+        real(sg, ch)
+        raise KeyboardInterrupt
+
+    with rig(siggen, meas=_siggen_meas_follow_plan()) as log:
+        guard.arm = arm_then_stop
+        try:
+            rc, out = _quiet(guard.run_main, siggen.main, ['--sg', '1'])
+        finally:
+            guard.arm = real
+    assert rc == guard.EXIT_CTRL_C, (rc, out)
+    assert log.sg_writes() == [('sg', 'set_offset', 1, 0.0),
+                               ('sg', 'set_output', 1, False)], log.sg_writes()
+    assert 'NOT CONFIRMED' not in out
+
+
+def test_run_main_exits_not_zeroed_when_an_error_ends_the_run():
+    """An exception ends the run and the zeroing fails too: the traceback
+    still prints, and the exit says not zeroed (5), not 1."""
+    with rig(siggen, fail={'set_basic_wave': RuntimeError('wedged'),
+                           'set_offset': OSError('gone')}) as log:
+        rc, out = _quiet(guard.run_main, siggen.main, ['--sg', '1'])
+    assert rc == guard.EXIT_NOT_ZEROED, (rc, out)
+    assert 'NOT CONFIRMED ZEROED' in out
+    assert 'wedged' in out                   # the traceback was printed
+    assert log.sg_writes()[-1] == ('sg', 'set_output', 1, False)
+
+
+def test_zeroing_happens_before_the_sg_is_closed():
+    """Every script zeroes while its SG session is open (the fake refuses
+    writes after close())."""
+    for label, mod, argv, ch, env, meas in GUARDED:
+        with tempfile.TemporaryDirectory() as d:
+            if mod is lan:
+                argv = argv + ['--out', os.path.join(d, 'plot.png')]
+            with rig(mod, env=env, meas=meas()) as log:
+                rc, out = _quiet(guard.run_main, mod.main, argv)
+        assert rc in (0, 1), (label, rc, out)
+        assert not [w for w in log.sg_writes() if w[1].endswith('!closed')], \
+            (label, log.sg_writes()[-3:])
+        _assert_safe_order(log, ch)
+        assert FakeSG.instances[0].closed, label
+
+
 def _run():
     # Failures are collected, not fatal (`#280`): failing fast reported one
     # broken test in suites that had five. Tracebacks land after the count
@@ -777,7 +1145,7 @@ def _run():
     for fn in fns:
         try:
             fn()
-        except Exception:
+        except (Exception, KeyboardInterrupt):
             failed.append((fn.__name__, traceback.format_exc()))
             print(f"FAIL {fn.__name__}")
             continue

@@ -159,19 +159,18 @@ def main(argv=None):
                          "and selects one on this channel. It never "
                          "switches the output ON."):
             return guard.EXIT_NOT_CONFIRMED
-        restore = guard.arm()
+        restore = guard.arm(sg, args.sg)
         sg.set_output(args.sg, False)
         rc = _stages(sg, args)
     except KeyboardInterrupt:
-        print("\nStopped (Ctrl+C or a stop signal)."
-              + ("" if restore else " Nothing was sent to the SG."))
+        print(guard.stopped_text(args.sg, restore is not None))
         rc = guard.EXIT_CTRL_C
     finally:
-        if restore is not None:
+        if restore is not None or guard.armed(sg):
             zeroed = guard.disarm(sg, args.sg, restore)
         sg.close()
     return rc if zeroed else guard.EXIT_NOT_ZEROED
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(guard.run_main(main))

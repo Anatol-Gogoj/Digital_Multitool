@@ -132,7 +132,7 @@ def main(argv=None):
                        f"the output ON, wired to scope CH{scope_ch}.",
                 peak_v=ARB_PEAK_BOUND):
             return guard.EXIT_NOT_CONFIRMED
-        restore = guard.arm()
+        restore = guard.arm(sg, sg_ch)
         # A known start: nothing on until the first arb is loaded.
         sg.set_output(sg_ch, False)
         sg.set_load_polarity(sg_ch, load='HZ', polarity='NOR')
@@ -143,6 +143,9 @@ def main(argv=None):
         scope.set_trigger_edge(source=f'CH{scope_ch}', level=0.0, slope='RISE')
 
         for name, samples in arbs.items():
+            # Off before each upload: a stop that cuts an arb transfer short
+            # must not leave the previous arb playing.
+            sg.set_output(sg_ch, False)
             clean = sg.upload_arb(sg_ch, name.replace(' ', '')[:12],
                                   list(samples), points=NPTS,
                                   freq_hz=FREQ, amp_vpp=AMP, offset_v=0.0)
@@ -162,11 +165,10 @@ def main(argv=None):
             print(f"  {name:18s} freq={meas.get('freq')!s:>10}  "
                   f"pk2pk={meas.get('pk2pk')!s:>8}  shape r={corr:.3f}")
     except KeyboardInterrupt:
-        print("\nStopped (Ctrl+C or a stop signal)."
-              + ("" if restore else " Nothing was sent to the SG."))
+        print(guard.stopped_text(sg_ch, restore is not None))
         stopped = True
     finally:
-        if restore is not None:
+        if restore is not None or guard.armed(sg):
             zeroed = guard.disarm(sg, sg_ch, restore)
         sg.close()
         if scope is not None:
@@ -212,4 +214,4 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(guard.run_main(main))

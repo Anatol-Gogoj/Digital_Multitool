@@ -704,6 +704,115 @@ def csv_overwrite_ok(path):
         f"sweep's rows?", default='no')
 
 
+SG_ON_Q = "Enable SG output"
+
+
+def _sg_read_num(values, key):
+    """A finite number the driver parsed out of a read, else None."""
+    v = values.get(key)
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    return float(v) if math.isfinite(v) else None
+
+
+def sg_output_on_text(channel, data, error=None):
+    """The question the Output ON box asks for SG CH`channel` (#520).
+
+    Built from `data` as _sg_fetch_channel read it from the generator
+    just before the box opens, never from the tab's inputs: those can hold
+    a level typed but not applied, or one the front panel has changed
+    since the last read. A failed or unusable read says so (the box still
+    defaults to No). The caller adds the 1 V = 1 kV line.
+
+    The peak is |offset| + Vpp/2 (|offset| for DC): the largest level the
+    channel reaches, whichever way the polarity setting turns the
+    waveform. It is given in kV at the DEA only for a High-Z load: with a
+    resistive load set, the level into an input of higher impedance can be
+    higher than the set one (general generator behavior, not
+    bench-verified on the 4055B), so the box says that instead of a
+    number. NOISE, a waveform type the app does not know, and a read
+    missing the amplitude or offset give no peak. Modulation and sweep
+    are not read (no new SCPI), and the box says so."""
+    ask = f"Turn CH{channel} output ON?"
+    bswv = outp = None
+    if error is None and isinstance(data, dict):
+        bswv, outp = data.get('bswv'), data.get('outp')
+    if not isinstance(bswv, dict) or not isinstance(outp, dict):
+        why = (f": {error}" if error is not None
+               else " (the read returned nothing usable)")
+        return (f"{ask}\n\nCould not read CH{channel} from the generator"
+                f"{why}.\n\nIts waveform and level are unknown: check the "
+                f"generator's front panel before you answer Yes.")
+
+    def volts(x, unit='V'):
+        # + 0.0 turns a read of -0 into 0
+        return f"{x + 0.0:.6g} {unit}" if x is not None else "not read"
+
+    wave = str(bswv.get('WVTP', '?')).upper()
+    amp, off = _sg_read_num(bswv, 'AMP'), _sg_read_num(bswv, 'OFST')
+    lines = [ask, "", f"CH{channel} as read from the generator just now:",
+             f"  Waveform: {wave}"]
+    if wave == 'DC':
+        lines.append("  Amplitude: none (DC)")
+        peak = abs(off) if off is not None else None
+        no_peak = "offset not read"
+    elif wave == 'NOISE':
+        lines.append(f"  Noise: stdev "
+                     f"{volts(_sg_read_num(bswv, 'STDEV'))}, mean "
+                     f"{volts(_sg_read_num(bswv, 'MEAN'))}")
+        peak, no_peak = None, "noise has no bounded peak"
+    elif wave not in BK4055B.WAVEFORMS:
+        lines.append(f"  Amplitude: {volts(amp, 'Vpp')}")
+        peak, no_peak = None, "a waveform type the app does not know"
+    else:
+        lines.append(f"  Amplitude: {volts(amp, 'Vpp')}")
+        peak = (abs(off) + abs(amp) / 2 if amp is not None
+                and off is not None else None)
+        no_peak = "amplitude or offset not read"
+    lines.append(f"  Offset: {volts(off)}")
+    load = outp.get('load')
+    if peak is None:
+        lines.append(f"  Peak: unknown ({no_peak}): check the front panel")
+    elif load == 'HZ':
+        lines.append(f"  Peak: {volts(peak)} = {peak + 0.0:.6g} kV at the DEA "
+                     f"if this channel feeds the Trek")
+    elif not load:
+        lines.append(f"  Peak: {volts(peak)} as set, but the load was not "
+                     f"read. If Load is a resistive value, the level into an "
+                     f"input of higher impedance can be higher, so more than "
+                     f"{peak + 0.0:.6g} kV at the DEA may be possible: check "
+                     f"Load on the front panel")
+    else:
+        lines.append(f"  Peak: {volts(peak)} as set for the load below. Into "
+                     f"an input of higher impedance than that load the level "
+                     f"can be higher (not bench-checked on this generator), "
+                     f"so more than {peak + 0.0:.6g} kV at the DEA may be "
+                     f"possible: set Load to {SG_LOAD_HIGHZ} first")
+    lines.append("  Load: " + (SG_LOAD_HIGHZ if load == 'HZ'
+                               else f"{load} ohm" if load else "not read"))
+    lines.append(f"  Polarity: {outp.get('polarity') or 'not read'}")
+    burst = data.get('burst')
+    state = (str(burst.get('STATE', '')).upper()
+             if isinstance(burst, dict) else '')
+    if state == 'ON':
+        ncyc = burst.get('TIME')
+        ncyc = (f", {ncyc + 0.0:g} cycles" if _sg_read_num(burst, 'TIME')
+                is not None else f", {ncyc} cycles" if ncyc else "")
+        lines.append(f"  Burst: ON{ncyc}, trigger "
+                     f"{burst.get('TRSR', 'not read')}")
+    elif state == 'OFF':
+        lines.append("  Burst: off")
+    else:
+        lines.append("  Burst: not read")
+    if wave == 'ARB':
+        lines.append(f"  ARB: {data.get('arb') or 'name not read'}")
+    lines.append("  Not read: modulation and sweep (check the front panel)")
+    if outp.get('state') is True:
+        lines += ["", f"The generator reports CH{channel} output is "
+                      f"already ON."]
+    return "\n".join(lines)
+
+
 def _lan_reachable(resource, timeout=2.0):
     """Quick TCP liveness probe of a TCPIP VISA resource's host, so a missing
     box/cable falls back to USB fast instead of waiting out a long VISA open
@@ -8636,22 +8745,7 @@ class InstrumentControlGUI:
             return
         widgets = self.sg_channel_widgets[channel]
         new_state = not widgets['output'].get()
-        if new_state:
-            # Turning an output ON can energize the Trek HV amplifier on
-            # this bench (1 V = 1 kV) — the PSU already confirms; the SG
-            # must too (audit 2026-07-25). Enter defaults to No.
-            wave = widgets['waveform'].get() if 'waveform' in widgets else '?'
-            try:
-                off = float(widgets['offset'].get())
-            except (KeyError, TypeError, ValueError):
-                off = None
-            detail = f"Turn CH{channel} output ON? ({wave}" + \
-                (f", offset {off:g} V" if off is not None else "") + ")"
-            if not messagebox.askyesno(
-                    "Enable SG output",
-                    detail + "\n\nIf this channel feeds the Trek, "
-                    "1 V = 1 kV at the DEA.", default='no'):
-                return
+        sg = self.sg
 
         def done(_result, error):
             if error:
@@ -8662,8 +8756,87 @@ class InstrumentControlGUI:
             self.status_bar.config(
                 text=f"CH{channel} output {'ON' if new_state else 'OFF'}")
 
-        self._run_bg(lambda: self.sg.set_output(channel, new_state), done,
-                     busy='sg-io')
+        # OFF takes no busy key: an Apply, a Read Instrument or the ON
+        # side's read on the other channel must not refuse it, and the
+        # driver's I/O lock already orders it with them (#520 review).
+        def switch():
+            return self._run_bg(
+                lambda: self.sg.set_output(channel, new_state), done,
+                busy='sg-io' if new_state else None)
+
+        if not new_state:
+            switch()
+            return
+
+        # Turning an output ON can energize the Trek HV amplifier on this
+        # bench (1 V = 1 kV) -- the PSU already confirms; the SG must too
+        # (audit 2026-07-25). Enter defaults to No. The box quotes what the
+        # generator holds, read just now in the background, not the tab's
+        # inputs: Output ON sends only OUTP ON, so the channel energizes
+        # with whatever it holds, typed-but-not-applied or front-panel
+        # changes included (#520).
+        def read():
+            # Drained and echo-checked like the sweep's read-back, so a
+            # reply left over from a query that timed out is refused (the
+            # box then says it could not read) rather than quoted as this
+            # channel's level (#520 review). The lock spans only the drain
+            # and the first query, so an Abort or a close waits for one
+            # query at most, as before; OUTP?'s own echo check catches a
+            # late reply on its own.
+            with _io_lock(sg):
+                sg._drain()
+                bswv = sg.get_basic_wave_dict(channel, check_echo=True)
+            outp = sg.get_output_dict(channel, check_echo=True)
+            return self._sg_fetch_channel(channel, bswv=bswv, outp=outp)
+
+        def asked(data, error):
+            # A window close pumps the event loop while it waits for a run
+            # to stop: no box may open there and hold the close up.
+            if getattr(self, '_app_closing', False):
+                return
+            if not messagebox.askyesno(
+                    SG_ON_Q,
+                    sg_output_on_text(channel, data, error)
+                    + "\n\nIf this channel feeds the Trek, "
+                    "1 V = 1 kV at the DEA.", default='no'):
+                try:
+                    on = error is None and data['outp']['state'] is True
+                except (KeyError, TypeError):
+                    on = False
+                if on:
+                    # The front panel switched it ON: show that, so the
+                    # button can switch it OFF in one click.
+                    widgets['output'].set(True)
+                    self._sg_set_output_button(channel, True)
+                    self.status_bar.config(
+                        text=f"CH{channel} output is ON at the generator "
+                             f"(read just now); Output switches it OFF")
+                else:
+                    self.status_bar.config(
+                        text=f"CH{channel} output left OFF")
+                return
+            # The read and the box took time, and the tab stayed live:
+            # check again what was checked before the read.
+            if getattr(self, '_app_closing', False):
+                return
+            if self.sg is None or self.sg is not sg:
+                messagebox.showwarning(
+                    SG_ON_Q,
+                    f"The signal generator was reconnected or disconnected "
+                    f"while the box was open. CH{channel} was not switched "
+                    f"ON; press Output ON again.")
+                return
+            if self._sg_live_locked(channel):
+                return
+            if self._sg_sweep_locked(channel):
+                return
+            if not switch():
+                self.status_bar.config(
+                    text=f"CH{channel} was not switched ON: another Signal "
+                         f"Gen command was running. Press Output ON again.")
+
+        self.status_bar.config(text=f"Reading CH{channel} before Output ON...")
+        self._run_bg(read, asked, busy='sg-io')
 
     # ---- Signal Gen stepped sweep (#65) ------------------------------------
     # Steps one channel through a frequency axis x an amplitude axis, like

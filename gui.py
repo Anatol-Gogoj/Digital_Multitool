@@ -8487,6 +8487,13 @@ class InstrumentControlGUI:
     def _sg_load_to_wire(self, ch):
         """UI load value -> SCPI token ('HZ' or ohms). Raises on bad input."""
         ui = self.sg_channel_widgets[ch]['load'].get().strip()
+        if not ui:
+            # _sg_populate_inputs blanks the field when the generator's
+            # reply did not carry the load (#522 review)
+            raise ValueError(f"CH{ch}'s Load is blank: the generator's "
+                             f"last reply did not say its load. Choose "
+                             f"{SG_LOAD_HIGHZ} or type a resistance in ohms "
+                             f"(Advanced mode, Channel {ch} tab).")
         if ui.upper() in (SG_LOAD_HIGHZ.upper(), 'HZ', 'HIZ', 'HIGHZ'):
             return 'HZ'
         try:
@@ -8684,6 +8691,10 @@ class InstrumentControlGUI:
                 params[bk] = value
             burst_period = float(widgets['burst_prd'].get() or 0)
             burst_ncyc = int(float(widgets['burst_ncyc'].get() or 1))
+            # Inside the try: a Load field left blank by a read that did
+            # not carry the load (or typed wrong) is refused in a box, and
+            # a preset chain still moves on (#522 review)
+            load = self._sg_load_to_wire(channel)
         except Exception as e:
             messagebox.showerror("Configuration Error", str(e))
             if _then:
@@ -8691,7 +8702,6 @@ class InstrumentControlGUI:
             return
         arb = (widgets['arb_name_var'].get().strip()
                if wave == 'ARB' and SG_ARB_ENABLED else '')
-        load = self._sg_load_to_wire(channel)
         polarity = widgets['polarity'].get()
         burst_on = widgets['burst_on'].get()
         burst_trsr = widgets['burst_trsr'].get() or 'MAN'

@@ -64,6 +64,9 @@ class _Entry:
     def insert(self, _i, text):
         self.value = text
 
+    def get(self):
+        return self.value
+
 
 def _app(load='50', polarity='INVT'):
     applied = {k: _Label() for k in
@@ -127,9 +130,41 @@ def test_populate_blanks_the_load_field_for_an_unread_load():
     try:
         G._sg_load_to_wire(app, 1)
     except ValueError as e:
-        assert 'Load must be' in str(e), e
+        assert "CH1's Load is blank" in str(e), e
     else:
         raise AssertionError("an unread load reached the wire")
+
+
+def test_apply_on_a_blank_load_shows_a_box_writes_nothing_and_chains_on():
+    """Review of #522: _sg_load_to_wire sat after Apply's try, so a blank
+    Load raised out of the Tk callback: no box, and a preset chain's
+    `_then` never ran."""
+    app, widgets = _app(load='')
+    widgets['arb_name_var'] = _Var('')
+    widgets['sync_on'] = _Var(False)
+    widgets['burst_prd'] = _Entry('')
+    widgets['waveform'] = _Var('DC')
+    for key in gui.SG_BSWV_KEYS:
+        widgets[key] = _Entry('0')
+    app._sg_live_locked = lambda ch: False
+    app._sg_sweep_locked = lambda ch: False
+    writes = []
+    app.sg = _types.SimpleNamespace(
+        set_basic_wave=lambda *a, **k: writes.append(('bswv', a, k)),
+        set_load_polarity=lambda *a, **k: writes.append(('load', a, k)))
+    app._run_bg = lambda *a, **k: writes.append(('run_bg', a, k))
+    boxes, chained = [], []
+    real = gui.messagebox.showerror
+    gui.messagebox.showerror = lambda title, text, **k: boxes.append(
+        (title, text))
+    try:
+        G.apply_sg_channel(app, 1, _then=lambda: chained.append(1))
+    finally:
+        gui.messagebox.showerror = real
+    assert boxes and boxes[0][0] == "Configuration Error", boxes
+    assert "CH1's Load is blank" in boxes[0][1], boxes
+    assert chained == [1], chained
+    assert writes == [], writes
 
 
 def test_populate_sets_a_read_load_and_polarity():

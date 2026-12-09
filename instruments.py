@@ -23,6 +23,7 @@ than one unit of the same model is connected):
 The DC power supply behind the CP2102 USB-UART bridge uses serial transport
 via pyserial (NOT USB-TMC); see BK9174B below.
 """
+import math
 import re
 import time
 import struct
@@ -899,24 +900,65 @@ class BK4055B(VisaInstrument):
                              f"its own: {raw[:48]!r}")
 
     def get_output_dict(self, channel, check_echo=False):
-        """Parse output state into {'state': bool, 'load': str, 'polarity': str}.
+        """Parse output state into {'state': bool, 'load': str or None,
+        'polarity': str or None, 'token': str}.
 
         The instrument echoes e.g. 'C1:OUTP ON,LOAD,HZ,PLRT,NOR'. Load is kept
-        as a string ('HZ' or a numeric ohm value like '50'). check_echo: see
-        _check_echo.
+        as a string: 'HZ', or the ohm value as sent (e.g. '50'). Polarity is
+        'NOR' or 'INVT'. Either is None when the reply does not carry it or
+        carries something else: a guessed 'HZ' would understate the level a
+        High-Z input sees by up to 2x at 50 ohm, so no caller may take a
+        missing load for High-Z (#522 review, at #524's request). check_echo:
+        see _check_echo.
+
+        'state' is True only for an ON state word, so any other reply (no
+        state word at all included) reads as OFF there. 'token' is the state
+        word as parsed, upper-cased: the first field after the header ('' for
+        a header and a space with nothing after), or of the whole reply when
+        it has no space, so a bare 'C1:OUTP' gives 'C1:OUTP'. It is for a
+        caller that must not take an unrecognized reply as OFF: the DRY
+        run's at-rest check (#522) clears only on exactly 'OFF'.
         """
         raw = self.ask(f'C{channel}:OUTP?')
         if check_echo:
             self._check_echo(raw, channel, 'OUTP')
         body = raw.split(' ', 1)[1] if ' ' in raw else raw
         tokens = [t for t in body.split(',') if t != '']
-        state = tokens[0].upper() == 'ON' if tokens else False
+        token = tokens[0].upper() if tokens else ''
+        state = token == 'ON'
         pairs = dict(zip(tokens[1::2], tokens[2::2]))
         return {
             'state': state,
-            'load': pairs.get('LOAD', 'HZ'),
-            'polarity': pairs.get('PLRT', 'NOR'),
+            'load': self._outp_load(pairs.get('LOAD')),
+            'polarity': self._outp_polarity(pairs.get('PLRT')),
+            'token': token,
         }
+
+    @staticmethod
+    def _outp_load(raw):
+        """An OUTP? reply's LOAD value -> 'HZ', the ohms as sent ('50'), or
+        None when it is missing or not a positive, finite resistance."""
+        if raw is None:
+            return None
+        text = raw.strip()
+        if text.upper() == 'HZ':
+            return 'HZ'
+        try:
+            ohms = float(text)
+        except ValueError:
+            return None
+        if not math.isfinite(ohms) or ohms <= 0:
+            return None
+        return text
+
+    @staticmethod
+    def _outp_polarity(raw):
+        """An OUTP? reply's PLRT value -> 'NOR' or 'INVT', or None when it
+        is missing or anything else."""
+        if raw is None:
+            return None
+        text = raw.strip().upper()
+        return text if text in ('NOR', 'INVT') else None
 
     # -- Burst / sync output (issue #45; short commands, USB-safe) ---------
     # Response forms bench-captured 2026-07-10 (fw 1.01.01.33R3):

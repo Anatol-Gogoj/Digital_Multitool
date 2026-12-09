@@ -133,8 +133,10 @@ Launch: `.venv/bin/python gui.py`
 ## M. SLDEA telemetry sidecar — DRY-RUN smoke (PR #218, issues #157/#189)
 
 > **No high voltage is involved in this section.** A dry run never
-> commands the signal generator, so the app puts no control voltage into
-> the Trek. Leave the HV off. This is the only thing gating whether
+> commands the signal generator, and with the generator connected it
+> refuses to start while its channel's output is ON (#522). It cannot see
+> a channel switched on after it starts, or any channel with no generator
+> connected. Leave the HV off. This is the only thing gating whether
 > `telemetry.csv` can be trusted, and it needs no HV training to run.
 
 **Setup:** the **Linux** bench PC (instrument control does not work on
@@ -156,7 +158,7 @@ and then gives no baseline frame stops the run too (§S7).
    - [ ] **Enabled** is ticked and **Rate (Hz)** reads `2`
 3. Make the run short so this takes minutes, not an hour: **Start 0**, **End 1**, **Step 0.5**, **Ramp 2**, **Landing 10**
    - [ ] the summary line under the fields shows a total well under two minutes
-4. **The `DRY RUN — HV OFF` checkbox stays TICKED.** The run button must read **▶ Run (DRY)** in blue
+4. **The `DRY RUN (sends nothing to the SG)` checkbox stays TICKED.** The run button must read **▶ Run (DRY)** in blue
    - [ ] if it reads **▶ Run — LIVE HV** in red, re-tick the box — do not continue
 5. Press **▶ Run (DRY)** and let it finish. The run log's first line is `run dir: …` — that folder is what everything below refers to
 6. Open the run folder:
@@ -425,7 +427,7 @@ uses the §M dry-run mechanic, so it commands nothing.
 2. **Webcam** tab: **Stabilize (pin gain 0)**, then **🔒 Apply & Lock**
    (`#193` — every gray level of the margin above matters here)
    - [ ] note the exposure/gain the Stabilize step landed on
-3. **SLDEA Test** tab, **DRY RUN — HV OFF ticked**, button blue
+3. **SLDEA Test** tab, **DRY RUN (sends nothing to the SG) ticked**, button blue
    **▶ Run (DRY)**. Short profile: **Start 0, End 1, Step 0.5, Ramp 2,
    Landing 10**. Note the `run dir:` line.
 4. Analyse it:
@@ -729,7 +731,7 @@ Record the date and the Q1/Q5/Q10/Q11/Q13/Q14/Q16/Q17/Q18 numbers in
 connected, and the Trek's HV output off. ~5 min. SLDEA tab: **Start 0**,
 **End 1**, **Step 0.5**, **Ramp 2**, **Landing 10**, **SG CH: 1**, any
 value in the **Electrode** box (an empty one asks its own question
-first), and **DRY RUN — HV OFF** ticked. The camera must see a lit scene
+first), and **DRY RUN (sends nothing to the SG)** ticked. The camera must see a lit scene
 (the pre-flight's numbers line reads `contrast 20 gray levels` or more;
 added 2026-10-02): step 4 lets a run finish, and a run now stops itself
 at a flat baseline picture (§S).
@@ -768,7 +770,7 @@ camera, lit as for a real run. BNC from SG CH1 to scope CH1 (1 MΩ,
 20 mV/div for the stop, 0.5 V/div for the override staircase, timebase
 as the bench has it) for steps S4 and S7. ~25 min. SLDEA tab: **Start
 0**, **End 1**, **Step 0.25**, **Ramp 2**, **Landing 10**, **SG CH: 1**,
-any value in the **Electrode** box, and **DRY RUN — HV OFF** ticked.
+any value in the **Electrode** box, and **DRY RUN (sends nothing to the SG)** ticked.
 That profile has 10 frames (warm-up, baseline, two per landing) and
 takes about 50 s when it runs to the end.
 
@@ -847,7 +849,7 @@ one does, when the pre-flight had a camera (S7).
     - [ ] the run does NOT stop: the scope shows the whole staircase (0.25, 0.5, 0.75 and 1.0 V of control, each held about 10 s) and the run ends `complete — 10 frames`
     - [ ] afterwards the signal generator's CH1 output is OFF and its offset reads 0 V: the ordinary end-of-run zeroing
     - [ ] `run.log` and `setup.txt` carry the same override lines as S3 step 8, `run.log` has no `STOPPING NOW` and no `FAILED TO ZERO`
-13. Tick **DRY RUN — HV OFF** again. Type the good exposure back in the box and **Apply & Lock**
+13. Tick **DRY RUN (sends nothing to the SG)** again. Type the good exposure back in the box and **Apply & Lock**
 
 **S5. The settings warning appears when the Webcam entry differs from the lock** (rewritten 2026-10-06 for the #361 merge)
 

@@ -5815,6 +5815,9 @@ run.
   or an earlier Apply, can leave it at a level with the output on.
   Checking needs signal-generator reads, so it is new instrument I/O and
   needs a bench session first.
+  *Fixed by #522 (2026-12-02): a DRY run with the SG connected reads
+  its channel and refuses to start while its output is ON; see the
+  2026-12-02 entry at the end of this log.*
 - **Mid-run starts on main:** a sweep can still be *started* on a DRY
   run's channel mid-run, because the worker check guards LIVE runs only.
   The unmerged `claude/sldea-video-capture` adds `_cam_owned_by_sldea()`
@@ -9689,3 +9692,137 @@ python run_tests.py
   hypothesis: the SLDEA path never sets the scope's vertical scale, so
   V_Out eventually leaves the screen and `measure()` returns the 9.9E37
   invalid-measurement sentinel for the rest of the ramp.
+
+## A DRY run reads its SG channel first, and refuses to start while that channel's output is ON (2026-12-02)
+
+**TL;DR:** a DRY run sends nothing to the signal generator, but its
+checkbox said "HV OFF" and nothing looked at the generator. Now, with
+the generator connected, both start checks read the run's channel and
+refuse while its output is ON; with none connected the run starts and
+its log line says "SG not checked". The checkbox reads "DRY RUN (sends
+nothing to the SG)".
+
+**Observation (#522, a code read of main at 272af3d; no bench event).**
+
+- The checkbox read `DRY RUN — HV OFF` (`_sldea_build_run_row`,
+  re-set in `_sldea_dry_toggle`).
+- A DRY worker is handed no SG (`sg = self.sg if not dry else None`),
+  and every SG check in `sldea_run` sits inside `if not dry:`.
+- The start gate refused a DRY run only beside a sweep that was writing
+  its channel.
+- So a channel left ON at a level by a manual Apply, a stepped capture
+  or the front panel stayed live through a run filed as dry, with real
+  kV on the DEA. The 2026-09-23 entry ("▶ Run refuses to start beside a
+  Webcam-tab sweep") listed this as a follow-up and held it back as new
+  instrument I/O.
+
+**Decision.**
+
+- `sldea_dry_sg_refusal(sg, ch)` (module level in gui.py) reads the
+  run's channel: `C<n>:OUTP?`, then `C<n>:BSWV?` only when the output is
+  ON, to name what it is putting out. These are the two queries
+  `_sg_fetch_channel` sends at every connect and Read Instrument; no new
+  SCPI string. Under one hold of the SG's I/O lock the input buffer is
+  drained first (`_drain`, a read, as the #65 sweep does before its
+  read-backs), then both reads are echo-checked (`check_echo=True`). The
+  echo check stops a reply to another query passing as this one's; the
+  drain discards a late reply to an identical `C<n>:OUTP?` (Continuous
+  Logging, a Read Instrument, or this gate's own first call), which the
+  echo check cannot tell apart. Without it, a session left one reply
+  behind by a timed-out query passed the commit check with the first
+  call's OFF on a channel switched ON during the dialogs (adversarial
+  review of #522).
+- **The drain is bench-unverified on the 4055B.** BENCH_TEST section T
+  says of the #65 sweep's drain: "the 4055B never has, and over USB it
+  has wedged on unusual traffic before". Until section T step 3 passes,
+  this check carries the same risk at every DRY start with the generator
+  connected. A wedged box refuses the start (the read fails), and then
+  needs a front-panel power cycle; a channel that was ON stays ON until
+  then. Kept rather than dropped, because without it the stale-OFF hole
+  above is open.
+- An output that reads ON refuses the run: "SG CH1 output is ON (DC,
+  offset 0.5 V). A DRY run sends nothing to the generator, but the Trek
+  can still be live. Switch CH1 OFF first: on the Signal Gen tab press
+  Read Instrument, so CH1's Output button shows the state the generator
+  is in, then press Output." Read Instrument comes first
+  because the Output button flips the state the tab last saw, which for a
+  channel switched on at the front panel is OFF, so it would offer ON. A
+  read that fails refuses the run too, because an output that cannot be
+  read is not known to be OFF.
+- The check clears only on a state word of exactly `OFF`. The driver's
+  `get_output_dict` reads any word but `ON` as OFF in its `state`, so a
+  reply that passes the echo check with no state word (a bare `C1:OUTP`)
+  would have been logged as checked OFF. The driver now also returns the
+  word itself (`token`), and the gate refuses on anything but `ON` or
+  `OFF`, naming the word (owner-relayed review of #522). The driver's
+  `state` is unchanged, so the #65 sweep and every other caller parse as
+  before.
+- In the same driver change (asked for at #524's review), a reply that
+  does not carry a LOAD or a PLRT, or carries something else, gives
+  `load` / `polarity` None instead of a guessed `HZ` / `NOR`. A guessed
+  High-Z understates what a High-Z input such as the Trek sees by up to
+  2x when the channel is set for 50 ohm. On the Signal Gen tab an unread
+  load shows `--` and blanks the Load field, so Apply, a sweep and a
+  preset save refuse until a load is chosen; an unread polarity shows
+  `--` and leaves the Polarity field as it was. The 4055B's documented
+  reply carries both (`C1:OUTP ON,LOAD,HZ,PLRT,NOR`); a code comment says
+  some firmware sends the state alone, which nobody has dated or checked.
+- `_sldea_start_conflicts` makes the check for a DRY run with the SG
+  connected, so both gate calls do: the one at the top, before any
+  question, and the commit re-check, which asks nothing. A channel
+  switched ON while the start dialogs were open is refused at the commit
+  point.
+- A Signal Gen tab command in flight (`sg-io`) now holds off a DRY run
+  with the SG connected, as it already held off a LIVE run, and before
+  any read: an Output ON landing after the read would switch the channel
+  on behind the check.
+- With no SG connected nothing is read and the run starts. Its start
+  line in run.log ends `[SG not checked: not connected]`; a checked run's
+  ends `[SG CH<n> checked: output OFF]`. LIVE runs are unchanged.
+- With no SG handle while an instrument connect is in flight
+  (`connect`), the DRY run is held off instead: the SG's Reconnect drops
+  its handle while it works, and a channel left ON stays ON through it,
+  so "not connected" would be a guess.
+- A sweep already refusing the run on its own channel (the Webcam tab's
+  or the Signal Gen tab's) skips the read: it would only queue behind the
+  sweep's writes and add a second reason.
+- The checkbox says only what the software controls: `DRY RUN (sends
+  nothing to the SG)`. The software cannot switch the Trek's HV off.
+
+**Why refuse, not ask.** A sweep on the run's channel already refuses a
+DRY run because "a DRY run started now would not be dry". A channel left
+ON is the same state after the sweep has gone. A "start anyway" would
+file a run as dry that is not.
+
+**Cost.** The reads run on the Tk thread: the gate is synchronous, and
+nothing between the commit check and the run's claim may yield to Tk.
+How long they take on the bench is not measured; the drain alone waits
+its 60 ms read timeout on an empty buffer, at each gate call. Against a
+generator that does not answer, the window is held first for the wait
+for the lock (another thread, such as Continuous Logging, may be in its
+own query on the same dead link: up to the driver's timeout,
+`BK4055B.TIMEOUT_MS`, 5 s), then for this gate's own `OUTP?` timeout
+(5 s), and the run is refused. A link that dies while the start dialogs
+are open costs the same again at the commit re-check. tk_stall logs
+such freezes. No deadlock: no thread holds the SG's lock while it waits
+on Tk.
+
+**Left as is (review of #522).**
+
+- Only the run's own channel is read, as the issue asks. A run whose SG
+  CH box names CH2 while the Trek is wired to CH1 is not caught.
+- The #65 sweep's OFF read-back still uses the driver's `state`, so a
+  reply there with no state word reads as OFF. That is the sweep's code,
+  outside #522.
+
+**Not covered.**
+
+- The Signal Gen tab's Output, Apply and Fire during a DRY run: the
+  LIVE channel lock (`_sg_live_locked`) does not cover a DRY run's
+  channel, and only the #65 sweep reads `_sldea_dry_ch`. The front panel
+  is outside the software altogether.
+- Bench verification (#369), after section T step 3 has passed (the
+  drain): with Trek HV off, leave CH1 ON at 0.5 V and press ▶ Run in
+  DRY; the start is refused and names CH1. Then switch CH1 OFF and press
+  ▶ Run again; the run starts and run.log's start line ends
+  `[SG CH1 checked: output OFF]`.

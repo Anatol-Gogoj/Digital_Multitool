@@ -40,7 +40,9 @@ How to read this page:
 Safety statements that already exist in the repo (quoted, nothing added):
 - BENCH_TEST.md, section O: "Only for someone trained and authorized on that rig." and "closing
   the app is only a best-effort stop." Section M: "A dry run never commands the signal
-  generator, so the app puts no control voltage into the Trek. Leave the HV off." Section R: "Keep
+  generator, and with the generator connected it refuses to start while its channel's output is
+  ON (#522). It cannot see a channel switched on after it starts, or any channel with no generator
+  connected. Leave the HV off." Section R: "Keep
   the Trek's HV output OFF for this whole section."
 - CLAUDE.md: "Closing the app does not switch off the BK 9174B output". The manual: "A live run
   drives real HV up to 10 kV through the Trek." RUN_SHEET.md: "Bench - HV (authorized operator)".
@@ -140,9 +142,12 @@ The pre-flight picture appears when you press Run (section 5). Judge it like thi
 
 A dry run rehearses timing, camera and folder. It does not prove the scope window, the Trek
 polarity or the drive: it skips the scope check, the "Energize HV?" dialog and the watchdog, and
-never touches the signal generator. Keep the Trek's HV output off for the whole dry run.
-1. On the "SLDEA Test" tab the checkbox "DRY RUN - HV OFF" is ticked at start and the button reads
-   "Run (DRY)". If it says "LIVE - HV WILL BE DRIVEN", tick the checkbox again.
+sends nothing to the signal generator. It cannot switch the Trek off: with the generator connected
+it reads the run's channel first and refuses to start while that channel's output is ON (switch it
+OFF on the Signal Gen tab). With no generator connected it starts, and the run log says "SG not
+checked". Keep the Trek's HV output off for the whole dry run.
+1. On the "SLDEA Test" tab the checkbox "DRY RUN (sends nothing to the SG)" is ticked at start and
+   the button reads "Run (DRY)". If it says "LIVE - HV WILL BE DRIVEN", tick the checkbox again.
 2. A saved setup is faster: pick it under "Run configuration presets", across the top of the tab,
    and press "Load" (the tab stays in DRY), then still check every field this step and the next
    name. For a quick rehearsal use Start 0, End 1, Step 0.5, Ramp 2, Landing 10 (BENCH_TEST.md section M):
@@ -173,7 +178,7 @@ drive channel (CH1 by default) was left outputting goes to the Trek's control in
 amplified once the Trek's HV is on. The app's own dry-run text says a stopped sweep leaves the
 channel at its last level, and to set it to 0 V, or its output OFF, on the Signal Gen tab. Do that,
 and ask the lab how to confirm it and when the Trek's HV may be enabled (box item 12). Then untick
-"DRY RUN - HV OFF" (the row turns orange and says "LIVE - HV WILL BE DRIVEN") and press the button,
+"DRY RUN (sends nothing to the SG)" (the row turns orange and says "LIVE - HV WILL BE DRIVEN") and press the button,
 which now reads "Run - LIVE HV".
 
 The dialogs come in this order; a dry run skips items 5 to 10. Enter answers the default: No on

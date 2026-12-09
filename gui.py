@@ -341,6 +341,83 @@ def sldea_run_going(app):
                 or getattr(app, '_sldea_starting', False))
 
 
+def sldea_dry_sg_refusal(sg, ch):
+    """Why a DRY SLDEA run set to SG CH`ch` must not start yet, as a
+    (short, full) pair, or None when the channel's output reads OFF (#522).
+
+    A DRY run sends nothing to the generator, but a channel an earlier
+    Apply, stepped capture or the front panel left ON at a level still
+    drives the Trek, so the run would be filed as dry with real kV on the
+    DEA. The reads are the two `_sg_fetch_channel` runs at every connect
+    and Read Instrument (OUTP?, then BSWV? only when the output is ON, to
+    name what it is putting out). They are drained, asked and echo-checked
+    under one hold of the SG's I/O lock, as the #65 sweep's read-backs are:
+    the echo check stops a reply to another query passing as this one's,
+    and the drain first discards a late reply to an identical OUTP? (from
+    Continuous Logging, a Read Instrument, or this gate's own earlier call)
+    that the echo check cannot tell apart. A read that fails refuses the
+    run too: an output that cannot be read is not known to be OFF. So does
+    a reply whose state word is not exactly ON or OFF (the driver's
+    'token'): the driver's own 'state' reads any word but ON as OFF, and an
+    echo-correct reply with no state word would pass as checked OFF.
+
+    Called on the Tk thread from the start gate. Against a dead link it
+    holds the window for the wait for the lock (another thread's query on
+    the same dead link: up to the driver's timeout, BK4055B.TIMEOUT_MS,
+    5 s) plus its own OUTP? timeout, then refuses; an ON reply adds the
+    BSWV? read."""
+    try:
+        with _io_lock(sg):
+            sg._drain()
+            outp = sg.get_output_dict(ch, check_echo=True)
+            bswv = None
+            if outp.get('token') == 'ON':
+                try:
+                    bswv = sg.get_basic_wave_dict(ch, check_echo=True)
+                except Exception:
+                    bswv = None           # still ON; say what is known
+    except Exception as e:
+        err = f"{type(e).__name__}: {e}"
+        if len(err) > 120:
+            err = err[:117] + '...'
+        return (
+            f"SG CH{ch} could not be read for the DRY run's output check",
+            f"A DRY run reads SG CH{ch} before it starts, to make sure the "
+            f"channel's output is OFF: the run sends nothing to the "
+            f"generator, but a channel left ON still drives the Trek. The "
+            f"read failed ({err}), so the output is not known to be OFF. "
+            f"Check the generator (Signal Gen tab → Read Instrument), then "
+            f"press ▶ Run again.")
+    token = outp.get('token')
+    if token == 'OFF' and not outp.get('state'):
+        return None
+    if token != 'ON':
+        shown = repr(token)
+        if len(shown) > 40:
+            shown = shown[:37] + '...'
+        return (
+            f"SG CH{ch} could not be read for the DRY run's output check",
+            f"A DRY run reads SG CH{ch} before it starts, to make sure the "
+            f"channel's output is OFF: the run sends nothing to the "
+            f"generator, but a channel left ON still drives the Trek. The "
+            f"reply's state word was {shown}, not ON or OFF, so the output "
+            f"is not known to be OFF. Check the generator (Signal Gen tab → "
+            f"Read Instrument), then press ▶ Run again.")
+    if bswv is None:
+        what = "waveform and offset not read"
+    else:
+        ofst = bswv.get('OFST')
+        ofst = f"{ofst:g}" if isinstance(ofst, (int, float)) else str(ofst)
+        what = f"{bswv.get('WVTP', '?')}, offset {ofst} V"
+    return (
+        f"SG CH{ch}, the run's channel, has its output ON",
+        f"SG CH{ch} output is ON ({what}). A DRY run sends nothing to the "
+        f"generator, but the Trek can still be live. Switch CH{ch} OFF "
+        f"first: on the Signal Gen tab press Read Instrument, so CH{ch}'s "
+        f"Output button shows the state the generator is in, then press "
+        f"Output.")
+
+
 def sldea_alarm(app, show, title, text):
     """Show one of an SLDEA run's own alarm boxes, `show(title, text)`
     (messagebox.showerror for HV NOT ZEROED, showwarning for why a run
@@ -3801,7 +3878,8 @@ class InstrumentControlGUI:
         but the parents."""
         self.sldea_dryrun = tk.BooleanVar(value=True)
         self.sldea_dry_cb = tk.Checkbutton(
-            runf, text="DRY RUN — HV OFF", variable=self.sldea_dryrun,
+            runf, text="DRY RUN (sends nothing to the SG)",
+            variable=self.sldea_dryrun,
             command=self._sldea_dry_toggle, font=('TkDefaultFont', 10, 'bold'),
             indicatoron=True, padx=6)
         # the same drawn box as every ttk checkbox (#407): on X11 the
@@ -4140,9 +4218,12 @@ class InstrumentControlGUI:
     def _sldea_dry_toggle(self):
         # The checkbox TEXT must state the current mode, not just tint it:
         # in LIVE mode it used to still read 'DRY RUN — HV OFF' (audit
-        # 2026-07-25 — color was the only signal).
+        # 2026-07-25 — color was the only signal). DRY says only what the
+        # software controls (#522): it sends nothing to the SG, but it
+        # cannot switch the Trek's HV off, so 'HV OFF' promised what
+        # it could not check.
         if self.sldea_dryrun.get():
-            self.sldea_dry_cb.config(text="DRY RUN — HV OFF",
+            self.sldea_dry_cb.config(text="DRY RUN (sends nothing to the SG)",
                                      bg=uc.ROW_DRY, fg=uc.TEXT,
                                      selectcolor=uc.ROW_DRY)
             self.sldea_run_btn.config(text="▶ Run (DRY)", bg=uc.FILL_DRY,
@@ -4684,6 +4765,10 @@ class InstrumentControlGUI:
         """
         reasons = []
         ask = job = None
+        # A sweep found writing the run's own channel already refuses the
+        # run; the DRY at-rest read below then has nothing to add and would
+        # only queue on the SG's lock behind the sweep's writes (#522).
+        chan_claimed = False
         if self._cam_worker_alive():
             kind, ch = self._cam_seq_kind, self._cam_seq_ch
             if not self.cam_seq_running:
@@ -4694,6 +4779,7 @@ class InstrumentControlGUI:
                     "signal-generator write already under way). That "
                     "usually takes a moment."))
             elif kind == 'sweep' and ch == sgch:
+                chan_claimed = True
                 reasons.append((
                     f"a stepped sweep is writing SG CH{ch}, the run's "
                     f"channel",
@@ -4781,6 +4867,7 @@ class InstrumentControlGUI:
         # after its output-off.
         sweep_ch = getattr(self, '_sg_sweep_ch', None)
         if sweep_ch is not None and sweep_ch == sgch:
+            chan_claimed = True
             if self.sg_sweeping:
                 reasons.append((
                     f"the Signal Gen tab's sweep is stepping SG CH{sgch}, "
@@ -4802,14 +4889,42 @@ class InstrumentControlGUI:
                     f"run's channel, is still stopping: it finishes its "
                     f"write and switches CH{sgch} OFF first. That usually "
                     f"takes a moment."))
-        if not dry and 'sg-io' in self._bg_busy:
+        # A DRY run with the SG connected reads its channel (#522): an
+        # output left ON drives the Trek though the run sends nothing. A
+        # Signal Gen tab command in flight holds it off first, as it does a
+        # LIVE run: an Output ON landing after the read would switch the
+        # channel on behind the check, and the read would only queue
+        # behind it on the SG's lock. With no SG there is nothing to read,
+        # and sldea_run's start line says "SG not checked" -- unless a
+        # connect is in flight: the SG's Reconnect drops its handle while
+        # it works (and the startup auto-connect has none yet), so "not
+        # connected" would be a guess, and a channel left ON stays ON
+        # through a reconnect.
+        sg = getattr(self, 'sg', None)
+        if dry and sg is None and 'connect' in self._bg_busy:
+            reasons.append((
+                "an instrument connect is in flight, so the SG cannot be "
+                "checked",
+                "An instrument connect (a Reconnect, or the connect at "
+                "start-up) is still running. It may be connecting the "
+                "signal generator, and until it finishes this DRY run "
+                "cannot check that its channel's output is OFF. It "
+                "finishes by itself, usually within seconds."))
+        elif 'sg-io' in self._bg_busy and (not dry or sg is not None):
             reasons.append((
                 "a Signal Gen tab command is still being sent",
                 "A command from the Signal Gen tab (Apply, Output, Fire or "
-                "Read Instrument) is still being sent. A write "
-                "that landed after this run had set up its channel could "
-                "change the drive under it. It finishes by itself, usually "
-                "within seconds."))
+                "Read Instrument) is still being sent. "
+                + ("This DRY run checks that its channel's output is OFF, "
+                   "and a command landing after that check could switch it "
+                   "on." if dry else
+                   "A write that landed after this run had set up its "
+                   "channel could change the drive under it.")
+                + " It finishes by itself, usually within seconds."))
+        elif dry and sg is not None and not chan_claimed:
+            refusal = sldea_dry_sg_refusal(sg, sgch)
+            if refusal is not None:
+                reasons.append(refusal)
         return reasons, ask, job
 
     def _sldea_start_gate(self, sgch, dry, allowed=None, final=False):
@@ -5236,9 +5351,18 @@ class InstrumentControlGUI:
             self.sldea_run_btn.config(state='disabled')
             self.sldea_abort_btn.config(state='normal')
             self._sldea_elapsed = 0.0
+            # A DRY run's start line says whether its SG channel was read
+            # OFF at the commit check above (#522). Nothing from there to
+            # here yields to Tk, so self.sg is the handle that check saw.
+            if not dry:
+                sg_note = ''
+            elif self.sg is not None:
+                sg_note = f"  [SG CH{sgch} checked: output OFF]"
+            else:
+                sg_note = "  [SG not checked: not connected]"
             self._sldea_log(
                 f"{'DRY-RUN' if dry else 'LIVE HV'} start — {p.summary()}"
-                + f"  [{wd_log}]"
+                + f"  [{wd_log}]" + sg_note
                 + (f"  [telemetry: {tel_hz:g} Hz → "
                    f"{sldea_profile.TELEMETRY_FILENAME}]" if tel_on else "")
                 + (f"  [video: {vid_fps:g} fps → "
@@ -8363,6 +8487,13 @@ class InstrumentControlGUI:
     def _sg_load_to_wire(self, ch):
         """UI load value -> SCPI token ('HZ' or ohms). Raises on bad input."""
         ui = self.sg_channel_widgets[ch]['load'].get().strip()
+        if not ui:
+            # _sg_populate_inputs blanks the field when the generator's
+            # reply did not carry the load (#522 review)
+            raise ValueError(f"CH{ch}'s Load is blank: the generator's "
+                             f"last reply did not say its load. Choose "
+                             f"{SG_LOAD_HIGHZ} or type a resistance in ohms "
+                             f"(Advanced mode, Channel {ch} tab).")
         if ui.upper() in (SG_LOAD_HIGHZ.upper(), 'HZ', 'HIZ', 'HIGHZ'):
             return 'HZ'
         try:
@@ -8409,9 +8540,12 @@ class InstrumentControlGUI:
         for key, bk in SG_BSWV_KEYS.items():
             applied[key].config(text=str(bswv[bk]) if bk in bswv else '--')
         applied['arb'].config(text=data['arb'] or '--')
-        applied['load'].config(text=SG_LOAD_HIGHZ if outp['load'] == 'HZ'
-                               else outp['load'])
-        applied['polarity'].config(text=outp['polarity'])
+        # A load or polarity the reply did not carry is None (#522 review):
+        # show it as not read, never as a value
+        load = outp.get('load')
+        applied['load'].config(text=SG_LOAD_HIGHZ if load == 'HZ'
+                               else load if load else '--')
+        applied['polarity'].config(text=outp.get('polarity') or '--')
         widgets['output'].set(outp['state'])
         self._sg_set_output_button(ch, outp['state'])
         b = data['burst']
@@ -8438,9 +8572,15 @@ class InstrumentControlGUI:
         for key, bk in SG_BSWV_KEYS.items():
             if bk in bswv:
                 self._set_entry(widgets[key], bswv[bk])
-        widgets['load'].set(SG_LOAD_HIGHZ if outp['load'] == 'HZ'
-                            else outp['load'])
-        if outp['polarity'] in widgets['polarity']['values']:
+        # An unread load blanks the field rather than keeping the last
+        # value or guessing High-Z: Apply, a sweep and a preset save then
+        # refuse (_sg_load_to_wire) until a load is chosen (#522 review).
+        # An unread polarity (None) keeps the field as it was, as any
+        # value outside the list always has.
+        load = outp.get('load')
+        widgets['load'].set(SG_LOAD_HIGHZ if load == 'HZ'
+                            else load if load else '')
+        if outp.get('polarity') in widgets['polarity']['values']:
             widgets['polarity'].set(outp['polarity'])
         b = data['burst']
         if b is not None:
@@ -8551,6 +8691,10 @@ class InstrumentControlGUI:
                 params[bk] = value
             burst_period = float(widgets['burst_prd'].get() or 0)
             burst_ncyc = int(float(widgets['burst_ncyc'].get() or 1))
+            # Inside the try: a Load field left blank by a read that did
+            # not carry the load (or typed wrong) is refused in a box, and
+            # a preset chain still moves on (#522 review)
+            load = self._sg_load_to_wire(channel)
         except Exception as e:
             messagebox.showerror("Configuration Error", str(e))
             if _then:
@@ -8558,7 +8702,6 @@ class InstrumentControlGUI:
             return
         arb = (widgets['arb_name_var'].get().strip()
                if wave == 'ARB' and SG_ARB_ENABLED else '')
-        load = self._sg_load_to_wire(channel)
         polarity = widgets['polarity'].get()
         burst_on = widgets['burst_on'].get()
         burst_trsr = widgets['burst_trsr'].get() or 'MAN'

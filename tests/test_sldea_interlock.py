@@ -11,8 +11,8 @@ changes, so one foreign write could hold the wrong voltage for a whole
 landing. What is pinned here:
 
 * Run refuses beside a stepped sweep on its own SG channel, a timed
-  capture, a capture that is still stopping, a camera adjustment, and (LIVE
-  only) a Signal Gen tab command in flight. It ASKS (Enter = No) beside a
+  capture, a capture that is still stopping, a camera adjustment, and (LIVE,
+  or DRY with the SG connected, #522) a Signal Gen tab command in flight. It ASKS (Enter = No) beside a
   sweep on the other channel. The Signal Gen tab's own stepped sweep (#65)
   refuses a LIVE or DRY run on its channel, running or still stopping,
   and leaves the other channel free. The other order: a DRY run names
@@ -112,6 +112,9 @@ class _FakeSG:
         self.hold = None
         self.held = _threading.Event()
         self._lock = _threading.Lock()
+        # #522: a DRY run reads its channel first. OFF unless a test sets
+        # outp_on[channel]; reads go to `reads`, never to `writes`.
+        self.outp_on, self.reads = {}, []
 
     def _rec(self, call, channel, *args):
         with self._lock:
@@ -138,6 +141,19 @@ class _FakeSG:
 
     def burst_trigger(self, channel):
         self._rec('burst_trigger', channel)
+
+    def _drain(self):
+        pass
+
+    def get_output_dict(self, channel, check_echo=False):
+        self.reads.append(('OUTP?', channel))
+        on = bool(self.outp_on.get(channel))
+        return {'state': on, 'load': 'HZ', 'polarity': 'NOR',
+                'token': 'ON' if on else 'OFF'}
+
+    def get_basic_wave_dict(self, channel, check_echo=False):
+        self.reads.append(('BSWV?', channel))
+        return {'WVTP': 'DC', 'OFST': 0.5}
 
 
 class _MB:
@@ -599,10 +615,13 @@ def test_dry_runs_follow_the_same_channel_rule_in_their_own_words():
         assert not app._sldea_running
 
 
-def test_a_signal_gen_command_in_flight_holds_off_a_live_run_only():
+def test_a_signal_gen_command_in_flight_holds_off_a_run_that_uses_the_sg():
     """An Apply that landed after the run had set up its channel could swap
     the waveform under it, and the run re-sends only its offset. A DRY run
-    writes no SG channel, so it is not held off."""
+    with the SG connected is held off too (#522): it reads its channel's
+    output, and an Output ON landing after that read would switch the
+    channel on behind the check. A DRY run with no SG reads nothing, so it
+    is not held off."""
     mb = _MB()
     with _tempfile.TemporaryDirectory() as tmp, _patched(mb):
         app = _App(tmp, dry=False, sgch=1)
@@ -613,6 +632,15 @@ def test_a_signal_gen_command_in_flight_holds_off_a_live_run_only():
     mb = _MB()
     with _tempfile.TemporaryDirectory() as tmp, _patched(mb):
         app = _App(tmp, dry=True, sgch=1)
+        app._bg_busy.add('sg-io')
+        app.sldea_run()
+        _assert_refused(app, mb)
+        assert 'switch it on' in mb.message(BUSY), mb.message(BUSY)
+        assert app.sg.reads == [], app.sg.reads     # refused before reading
+    mb = _MB()
+    with _tempfile.TemporaryDirectory() as tmp, _patched(mb):
+        app = _App(tmp, dry=True, sgch=1)
+        app.sg = None
         app._bg_busy.add('sg-io')
         app.sldea_run()
         assert app.worker_done.wait(5) and mb.calls == [], mb.calls

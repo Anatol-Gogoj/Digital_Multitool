@@ -162,6 +162,7 @@ class _DriverSG:
         self.closed = False
         self.on_call = None
         self.fail_once = None
+        self.reads = []         # a DRY run's at-rest read (#522)
 
     def _call(self, name, channel, value, apply=None):
         held = self.lock.held_here()
@@ -183,6 +184,17 @@ class _DriverSG:
             self.by.append(threading.get_ident())
             if apply is not None:
                 apply()
+
+    def _drain(self):
+        with _io_lock(self):
+            self.reads.append(('drain', None, threading.get_ident()))
+
+    def get_output_dict(self, channel, check_echo=False):
+        with _io_lock(self):
+            self.reads.append(('OUTP?', channel, threading.get_ident()))
+            on = bool(self.out[channel])
+            return {'state': on, 'load': 'HZ', 'polarity': 'NOR',
+                    'token': 'ON' if on else 'OFF'}
 
     def landed_from(self, ident):
         """What landed from one thread, in order."""
@@ -584,9 +596,12 @@ def test_a_start_write_that_fails_inside_the_hold_lets_the_lock_go():
             assert app._sldea_sg_dc_ch is None and not app._sldea_running
 
 
-def test_a_dry_run_takes_no_sg_lock_and_writes_nothing():
-    """A DRY run never commands the SG, and it does not queue on the SG's
-    lock behind Continuous Logging either."""
+def test_a_dry_run_writes_nothing_and_its_worker_takes_no_sg_lock():
+    """A DRY run never commands the SG, and its worker does not queue on
+    the SG's lock behind Continuous Logging either. Since #522 the start
+    gate reads the run's channel on the Tk thread, under the lock, once
+    per gate call (the top and the commit re-check): exactly two holds,
+    both by the thread that pressed Run, and no Tk hand-off under them."""
     with tempfile.TemporaryDirectory() as tmp, \
             L._patched(L._MB(L.LIVE_OK)):
         app = _App(tmp, dry=True, real_worker=True)
@@ -594,7 +609,12 @@ def test_a_dry_run_takes_no_sg_lock_and_writes_nothing():
         _finished(app)
         assert app.lines, "the DRY run logged nothing"
         assert app.sg.writes == [] and app.sg.failed == [], app.sg.writes
-        assert app.sg.lock.holds == 0, app.sg.lock.holds
+        assert app.sg.lock.holds == 2, app.sg.lock.holds
+        me = threading.get_ident()
+        assert [r[:2] for r in app.sg.reads] == \
+            [('drain', None), ('OUTP?', 1)] * 2, app.sg.reads
+        assert {r[2] for r in app.sg.reads} == {me}, app.sg.reads
+        assert app.tk_under_lock == [], app.tk_under_lock
         assert _worker_marks(app) == [], _worker_marks(app)
 
 

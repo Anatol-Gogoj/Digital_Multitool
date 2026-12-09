@@ -35,6 +35,7 @@ import shutil
 import string
 import tempfile
 import threading
+import types
 
 import output_folder as of
 
@@ -845,7 +846,12 @@ def test_during_an_sldea_run_both_pickers_refuse_with_a_note():
                 'No concentration specified': True,
                 'No film thickness specified': True})
             gui.INSTRUMENTS_SUPPORTED = True    # the LIVE path on any OS
-            app.sg = object()     # "connected"; the stand-in never drives it
+            # "connected"; the stand-in never drives it, and a DRY run's
+            # at-rest read (#522) finds its output OFF
+            app.sg = types.SimpleNamespace(
+                _drain=lambda: None,
+                get_output_dict=lambda ch, check_echo=False: {'state': False,
+                                                              'token': 'OFF'})
             app.scope = None
             app._sldea_skip_preflight = True
             app._sldea_live_view = None     # no live-view window in a test

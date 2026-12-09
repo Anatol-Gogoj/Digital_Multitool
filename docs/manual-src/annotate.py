@@ -385,7 +385,7 @@ S["tab_sldea"] = {
         # The run row's badges go under the "Camera for this run" line
         # (#348), which sits between this row and the Run log: a plain
         # bottom badge covered its words (v1.4.3, see badge_below).
-        {"match": "DRY RUN — HV OFF", "badge_below": "Camera for this run",
+        {"match": "DRY RUN (sends nothing to the SG)", "badge_below": "Camera for this run",
          "label": "Safety toggle — untick only for a live HV run"},
         {"match": "▶ Run (DRY)", "badge_below": "Camera for this run",
          "label": "Starts the run — the label shows the mode"},

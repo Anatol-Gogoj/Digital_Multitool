@@ -79,11 +79,13 @@ def test_basic_wave_no_echo_prefix():
 def test_output_dict():
     sg = FakeSG(outp='C1:OUTP ON,LOAD,HZ,PLRT,NOR')
     d = sg.get_output_dict(1)
-    assert d == {'state': True, 'load': 'HZ', 'polarity': 'NOR'}
+    assert d == {'state': True, 'load': 'HZ', 'polarity': 'NOR',
+                 'token': 'ON'}
 
     sg = FakeSG(outp='C2:OUTP OFF,LOAD,50,PLRT,INVT')
     d = sg.get_output_dict(2)
-    assert d == {'state': False, 'load': '50', 'polarity': 'INVT'}
+    assert d == {'state': False, 'load': '50', 'polarity': 'INVT',
+                 'token': 'OFF'}
 
 
 def test_check_echo_passes_a_reply_that_is_its_own():
@@ -96,7 +98,7 @@ def test_check_echo_passes_a_reply_that_is_its_own():
     assert sg.get_basic_wave_dict(1, check_echo=True)['FRQ'] == 5.0
     sg = FakeSG(outp='C1:OUTP OFF,LOAD,HZ,PLRT,NOR')
     assert sg.get_output_dict(1, check_echo=True) == {
-        'state': False, 'load': 'HZ', 'polarity': 'NOR'}
+        'state': False, 'load': 'HZ', 'polarity': 'NOR', 'token': 'OFF'}
     sg = FakeSG(outp='C2:OUTP ON')
     assert sg.get_output_dict(2, check_echo=True)['state'] is True
     assert BK4055B._check_echo('C1:BSWV WVTP,SINE', 1, 'BSWV') is None
@@ -145,7 +147,7 @@ def test_without_check_echo_the_parse_stays_tolerant():
         assert sg.get_basic_wave_dict(1, **kw)['SYM'] == 50.0
         sg = FakeSG(outp='C2:OUTP ON,LOAD,50,PLRT,INVT')
         assert sg.get_output_dict(1, **kw) == {
-            'state': True, 'load': '50', 'polarity': 'INVT'}
+            'state': True, 'load': '50', 'polarity': 'INVT', 'token': 'ON'}
         sg = FakeSG(outp='OFF')
         assert sg.get_output_dict(1, **kw)['state'] is False
 
@@ -180,12 +182,53 @@ def test_fmt_param():
 
 
 def test_output_dict_minimal():
-    # Some firmware returns just the state.
+    # Some firmware returns just the state. Load and polarity are then
+    # None, not a guessed HZ / NOR (#522 review).
     sg = FakeSG(outp='C1:OUTP OFF')
     d = sg.get_output_dict(1)
     assert d['state'] is False
-    assert d['load'] == 'HZ'        # default
-    assert d['polarity'] == 'NOR'   # default
+    assert d['load'] is None
+    assert d['polarity'] is None
+    assert d['token'] == 'OFF'
+
+
+def test_output_dict_token_is_the_state_word_as_sent():
+    """'token' carries the state word itself (#522): 'state' reads any word
+    but ON as OFF, so a caller that must not take an unrecognized reply as
+    OFF checks the word. A headed reply with no state word passes the echo
+    check, and its token is not OFF."""
+    for raw, token, state in (('C1:OUTP on,LOAD,HZ', 'ON', True),
+                              ('C1:OUTP OFF', 'OFF', False),
+                              ('C1:OUTP', 'C1:OUTP', False),
+                              ('C1:OUTP ', '', False),
+                              ('C1:OUTP LOAD,HZ,PLRT,NOR', 'LOAD', False),
+                              ('C1:OUTP OF,LOAD,HZ', 'OF', False)):
+        d = FakeSG(outp=raw).get_output_dict(1, check_echo=True)
+        assert (d['token'], d['state']) == (token, state), (raw, d)
+
+
+def test_output_dict_load_and_polarity_are_none_unless_read():
+    """A missing or malformed LOAD or PLRT is None, never a default: a
+    guessed HZ would understate the level a High-Z input sees by up to 2x
+    (#522 review, at #524's request)."""
+    for raw, load, pol in (
+            ('C1:OUTP ON,LOAD,HZ,PLRT,NOR', 'HZ', 'NOR'),
+            ('C1:OUTP ON,LOAD,hz,PLRT,invt', 'HZ', 'INVT'),
+            ('C1:OUTP ON,LOAD,50,PLRT,INVT', '50', 'INVT'),
+            ('C1:OUTP ON,LOAD,600.5,PLRT,NOR', '600.5', 'NOR'),
+            ('C1:OUTP ON', None, None),
+            ('C1:OUTP ON,LOAD', None, None),
+            ('C1:OUTP ON,LOAD,,PLRT,NOR', None, None),
+            ('C1:OUTP ON,PLRT,NOR', None, 'NOR'),
+            ('C1:OUTP ON,LOAD,HZ', 'HZ', None),
+            ('C1:OUTP ON,LOAD,0,PLRT,NOR', None, 'NOR'),
+            ('C1:OUTP ON,LOAD,-50,PLRT,NOR', None, 'NOR'),
+            ('C1:OUTP ON,LOAD,nan,PLRT,NOR', None, 'NOR'),
+            ('C1:OUTP ON,LOAD,inf,PLRT,NOR', None, 'NOR'),
+            ('C1:OUTP ON,LOAD,50OHM,PLRT,NORMAL', None, None),
+            ('C1:OUTP ON,LOAD,HIGHZ,PLRT,X', None, None)):
+        d = FakeSG(outp=raw).get_output_dict(1, check_echo=True)
+        assert (d['load'], d['polarity']) == (load, pol), (raw, d)
 
 
 def test_samples_to_int16():

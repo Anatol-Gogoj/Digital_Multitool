@@ -151,6 +151,59 @@ starts the app gets the fix branch, which is `main` plus the fix.
 code**, so that one restart still shows the old version. Start the app from
 the icon once after that update.
 
+## Bench marker (#523)
+
+The app drives instruments only where `/etc/digital-multitool/bench.conf`
+exists, owned by root and writable by nobody else (0644). Without it, on any
+Windows copy, under WSL, or on a Linux PC that is not an instrument bench, it
+runs view-only. The marker also holds the signal generator's LAN VISA
+resource, so no address is in the repo:
+
+    # written by install_lab_launchers.sh
+    SG LAN resource: TCPIP0::<sg-address>::INSTR
+    HV bench: yes
+
+`HV bench` is written only with `--hv-bench` and nothing reads it yet. The app
+reads the marker once at start-up, so restart it after a change.
+
+**Rollout order: mark every bench, then merge, then update once.** Update
+Software deploys to the shared `_software` copy that every bench launches
+from, and the GitHub fallback launcher runs `main` HEAD. So the first update
+after the merge, or a share outage, puts the new build on EVERY bench at its
+next launch, and a bench without its marker then opens view-only. An older
+build ignores the marker, so marking ahead of the merge is harmless.
+
+1. On every instrument bench, copy `deploy/install_lab_launchers.sh` from a
+   checkout that has the marker change (before the merge, the #523 PR
+   branch) to `~/` with LF endings (see the line-endings trap above). An
+   older copy ignores the new options, writes no marker and still exits 0.
+2. On each, `sudo bash ~/install_lab_launchers.sh --sg-resource TCPIP0::<sg-address>::INSTR`
+   and check that it prints `M) wrote the bench marker`.
+3. Merge only once every instrument bench is marked.
+4. Tools -> Update Software once, from any bench. A bench missed in step 2
+   shows "Not a bench PC: view/edit" until it is marked and the app
+   restarted.
+
+A bench added later gets step 2 before its first launch.
+
+Other options: `--bench` marks a bench with the SG over USB only (no arb
+upload), `--no-sg-lan` (with `--bench`) drops the LAN resource,
+`--hv-bench yes|no` (with `--bench` or `--sg-resource`) records the HV flag,
+and `--unmark-bench` removes the marker. A marking run keeps the existing
+values it is not given; a run with no options leaves the marker alone. The
+installer refuses to mark a WSL install.
+
+`SCPI_SG_LAN` still overrides the SG resource for testing on a marked bench
+(empty disables the LAN attempt), and the footer shows "SG from SCPI_SG_LAN"
+while it is set. It does not unlock a machine without the marker. A resource
+that is not `TCPIP...::INSTR` is ignored (USB only), and the footer says so.
+Any account on a marked bench can set it, so the marker's root ownership
+guards which PCs are benches, not which SG a bench opens.
+
+The marker raises the bar for an accidental second writer to the SG. It does
+not stop a deliberate one: network isolation of the instrument subnet and the
+Trek front panel stay the controls.
+
 ## Start-up time — where it actually goes
 
 Measured on the bench PC:

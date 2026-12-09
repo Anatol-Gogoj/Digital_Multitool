@@ -73,6 +73,8 @@ class _SG:
         self.read_error = None
         self.on_write = None         # called as on_write(call, channel, args)
         self.stuck_on = False        # OUTP? keeps reading ON (wedged box)
+        self.swallow_amp = False     # an AMP write is taken and does nothing
+        self.stale = []              # OUTP? states answered before the real
 
     def _check(self, name):
         if self.closed:
@@ -99,6 +101,9 @@ class _SG:
         self._write('set_basic_wave', channel, params)
         if 'OFST' in params:
             self.offset[channel] = params['OFST']
+        if isinstance(self.bswv, dict) and not (
+                self.swallow_amp and 'AMP' in params):
+            self.bswv.update(params)
 
     def set_offset(self, channel, offset_v):
         self._write('set_offset', channel, offset_v)
@@ -121,6 +126,9 @@ class _SG:
             raise IOError('VI_ERROR_INV_OBJECT (session closed)')
         if self.read_error is not None:
             raise self.read_error
+        if self.stale:               # a late reply to an earlier OUTP?
+            return {'state': self.stale.pop(0), 'load': self.load,
+                    'polarity': 'NOR'}
         return {'state': self.state[channel] or self.stuck_on,
                 'load': self.load,
                 'polarity': 'NOR'}
@@ -470,12 +478,14 @@ def test_an_amplitude_sweep_ends_output_off_then_its_amplitude_back():
             ('set_basic_wave', 2, ({'AMP': 0.5},))], app.sg.writes
         # the zero's writes under the worker's lock hold
         assert [w[3] for w in app.sg.writes[2:]] == [True, True]
-        # the amplitude goes back only after OFF was read back
-        reads = [r for r in app.sg.reads if r[0] == 'OUTP?']
-        assert len(reads) == 2, app.sg.reads        # the box's, the zero's
+        # the amplitude goes back only after OFF was read back (twice), and
+        # is itself read back, echo-checked, under the same hold
+        kinds = [r[0] for r in app.sg.reads]
+        assert kinds == ['OUTP?', 'BSWV?', 'OUTP?', 'OUTP?', 'BSWV?'], kinds
+        assert all(r[2] and r[3] for r in app.sg.reads), app.sg.reads
         text = app.cam_seq_status.text
         assert "SG CH2 output OFF (read back), amplitude set back to " \
-               "0.5 Vpp" in text, text
+               "0.5 Vpp (read back)" in text, text
         assert app.cam_seq_status.fg == gui.uc.TEXT_OK
         assert mb.titles() == [CAM_Q], mb.calls
         assert app.buttons == [(2, False)], app.buttons
@@ -487,22 +497,33 @@ def test_an_amplitude_not_set_back_says_it_is_still_staged():
     """Its pre-sweep amplitude unread, or the write back failing: the
     output still reads OFF, so no alarm box, but the status line says the
     last amplitude is staged, in the alert color."""
-    for name, bswv, fail_after in (
-            ('unread', {'WVTP': 'SINE', 'OFST': 0.0}, None),
-            ('write fails', {'WVTP': 'SINE', 'OFST': 0.0, 'AMP': 0.5}, 2)):
+    amp = {'WVTP': 'SINE', 'OFST': 0.0, 'AMP': 0.5}
+    for name, bswv, fail_after, swallow, says in (
+            ('unread', {'WVTP': 'SINE', 'OFST': 0.0}, None, False,
+             "3 Vpp, is still staged (its amplitude before the sweep could"),
+            ('write fails', dict(amp), 2, False,
+             "3 Vpp, may still be staged (setting 0.5 Vpp back failed"),
+            ('write swallowed', dict(amp), None, True,
+             "3 Vpp, may still be staged (0.5 Vpp was sent back but the "
+             "generator reads 3 Vpp)")):
         mb = T._MB({CAM_Q: True})
         with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
             sg = _SG(state=True, bswv=bswv)
             if fail_after is not None:
                 sg.fail, sg.fail_after = {'set_basic_wave'}, fail_after
+            sg.on_write = (lambda call, ch, args, sg=sg, swallow=swallow:
+                           setattr(sg, 'swallow_amp', swallow)
+                           if call == 'set_output' else None)
             app = _App(tmp, sg=sg)
             _start(app, levels='1 3', param='Amplitude (Vpp)')
             _finish(app)
-            assert [c[0] for c in _calls(sg)] == [
-                'set_basic_wave', 'set_basic_wave', 'set_output'], name
+            sent = ['set_basic_wave', 'set_basic_wave', 'set_output']
+            if swallow:
+                sent.append('set_basic_wave')
+            assert [c[0] for c in _calls(sg)] == sent, (name, sg.writes)
             text = app.cam_seq_status.text
-            assert "SG CH1 output OFF (read back), but its last amplitude, " \
-                   "3 Vpp, is still staged" in text, (name, text)
+            assert "SG CH1 output OFF (read back), but the last amplitude " \
+                   "sent, " + says in text, (name, text)
             assert app.cam_seq_status.fg == gui.uc.TEXT_ALERT, name
             assert mb.titles('showerror') == [], (name, mb.calls)
             assert app.buttons == [(1, False)], (name, app.buttons)
@@ -735,6 +756,55 @@ def test_an_output_that_still_reads_on_or_cannot_be_read_is_not_zeroed():
             assert mb.titles('showerror') == [gui.CAM_STEP_NOT_ZEROED]
 
 
+def test_a_stale_off_reply_is_not_taken_as_the_zeros_read_back():
+    """A late reply to an earlier timed-out OUTP? passes the echo check.
+    With the output stuck ON after a dropped OFF write, a single read would
+    take that stale OFF; the second read gets the real ON."""
+    mb = T._MB({CAM_Q: True})
+    with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
+        sg = _SG(state=False)
+        app = _App(tmp, sg=sg)
+
+        def wedge(call, ch, args):
+            if call == 'set_basic_wave':
+                sg.stuck_on = True          # the OFF write will do nothing
+                sg.stale[:] = [False]       # and a stale OFF is queued
+        sg.on_write = wedge
+        _start(app, levels='2')
+        _finish(app)
+        text = app.cam_seq_status.text
+        assert "NOT zeroed" in text and "still reads ON" in text, text
+        assert mb.titles('showerror') == [gui.CAM_STEP_NOT_ZEROED]
+        assert app.buttons == [(1, True)], app.buttons
+
+
+def test_the_panel_waits_for_a_signal_gen_command_and_never_blocks_the_alarm():
+    # a Signal Gen command in flight sets the panel itself when it lands
+    mb = T._MB({CAM_Q: True})
+    with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
+        app = _App(tmp)
+        _start(app, levels='1')
+        app.cam_seq_thread.join(10)
+        app._bg_busy.add('sg-io')
+        _finish(app)
+        assert app.buttons == [], app.buttons
+        assert "set to 0 V, output OFF" in app.cam_seq_status.text
+    # a panel that raises still lets the NOT ZEROED alarm show
+    mb = T._MB({CAM_Q: True})
+    with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
+        sg = _SG(state=True)
+        app = _App(tmp, sg=sg)
+
+        def boom(ch, on):
+            raise RuntimeError("widget destroyed")
+        app._sg_set_output_button = boom
+        sg.fail = {'set_offset', 'set_output'}
+        _start(app, levels='1')
+        _finish(app)
+        assert "NOT zeroed" in app.cam_seq_status.text
+        assert mb.titles('showerror') == [gui.CAM_STEP_NOT_ZEROED]
+
+
 def test_an_sg_disconnected_mid_sweep_raises_the_alarm():
     mb = T._MB({CAM_Q: True})
     with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
@@ -772,11 +842,27 @@ def test_a_live_claim_after_the_last_level_is_left_to_the_run():
 def test_a_failed_bswv_read_gives_a_lower_bound():
     mb = T._MB({CAM_Q: False})
     with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
-        app = _App(tmp, sg=_SG(state=True, bswv=ValueError('stale')))
+        app = _App(tmp, sg=_SG(state=True, bswv=IOError('VI_ERROR_TMO')))
         _start(app, levels='0 4')
         msg = mb.message(CAM_Q)
         assert "CH1 output is ON (read now)" in msg, msg
         assert "at least 4 kV" in msg and "waveform could not be read" in msg
+
+
+def test_a_bswv_reply_that_is_not_its_own_makes_the_state_unknown():
+    """No drain: a BSWV? that answers for another query means a late reply
+    was queued ahead, so the OUTP? before it was one reply behind too. The
+    box must not quote it as read now."""
+    mb = T._MB({CAM_Q: False})
+    with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
+        bad = ValueError("C1:BSWV? got a reply that is not its own: "
+                         "'C1:OUTP OFF,LOAD,HZ,PLRT,NOR'")
+        app = _App(tmp, sg=_SG(state=False, bswv=bad))
+        _start(app, levels='0 4')
+        msg = mb.message(CAM_Q)
+        assert "(read now)" not in msg, msg
+        assert "could not be read now (ValueError" in msg, msg
+        assert "Treat it as ON" in msg, msg
 
 
 def test_a_signal_gen_command_in_flight_holds_the_sweep_off():

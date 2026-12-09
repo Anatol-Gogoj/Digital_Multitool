@@ -689,7 +689,9 @@ def cam_step_read(sg, ch):
     bench-verified yet (BENCH_TEST section T, #369), and a refused read
     only makes the box say to treat the output as ON. A failed OUTP? gives
     outp None and its error, and BSWV? is then not asked (a dead link would
-    only add its timeout). A failed BSWV? gives bswv None.
+    only add its timeout). A BSWV? that times out gives bswv None; one that
+    answers for another query gives outp None too, as the OUTP? before it
+    was then one reply behind.
 
     Called on the Tk thread. Against a dead link it holds the window for
     the wait for the lock (another thread's query on the same link: up to
@@ -700,6 +702,13 @@ def cam_step_read(sg, ch):
             outp = sg.get_output_dict(ch, check_echo=True)
             try:
                 bswv = sg.get_basic_wave_dict(ch, check_echo=True)
+            except ValueError as e:
+                # BSWV? got a reply that is not its own (or one that does
+                # not parse): with no drain, the likeliest cause is a late
+                # reply queued ahead, so the OUTP? just read was one reply
+                # behind as well and its state is not "read now"
+                # (adversarial pass on 810826c)
+                outp, bswv, error = None, None, e
             except Exception:
                 bswv = None
     except Exception as e:
@@ -833,8 +842,9 @@ def cam_step_zero_note(ch, key, errors, amp=None, staged=None):
     its channel (#521): 0 V then output OFF for an offset sweep, output
     OFF then the pre-sweep amplitude back for an amplitude sweep, and OFF
     read back. `errors` are the writes that failed, or the read-back that
-    did not confirm OFF. `amp` is the amplitude set back; `staged` is
-    (last amplitude, why) when it was not set back.
+    did not confirm OFF. `amp` is the amplitude set back and read back;
+    `staged` is (last amplitude sent, why, sure) when it was not: `sure`
+    when nothing was sent back, not when a write back was not confirmed.
 
     ok is True when all of it went through, False when the channel is NOT
     zeroed (the alarm), and None when the output reads OFF but the last
@@ -850,11 +860,12 @@ def cam_step_zero_note(ch, key, errors, amp=None, staged=None):
         return f"SG CH{ch} set to 0 V, output OFF (read back)", True
     if staged is None:
         return (f"SG CH{ch} output OFF (read back), amplitude set back to "
-                f"{amp:g} Vpp; its offset is as set"), True
-    last, why = staged
-    return (f"SG CH{ch} output OFF (read back), but its last amplitude, "
-            f"{last:g} Vpp, is still staged ({why}): set the amplitude on "
-            f"the Signal Gen tab before the next Output ON"), None
+                f"{amp:g} Vpp (read back); its offset is as set"), True
+    last, why, sure = staged
+    return (f"SG CH{ch} output OFF (read back), but the last amplitude sent, "
+            f"{last:g} Vpp, {'is still' if sure else 'may still be'} staged "
+            f"({why}): set the amplitude on the Signal Gen tab before the "
+            f"next Output ON"), None
 
 
 def cam_step_panel(app, ch, off):
@@ -866,11 +877,20 @@ def cam_step_panel(app, ch, off):
     reading the app with getattr, so stub apps need nothing new."""
     if off is None:
         return
+    # A Signal Gen tab command still in flight (an Output ON queued behind
+    # the zero's lock hold) lands after the zero and sets the panel itself
+    # when it finishes; this one would overwrite it with the older state
+    # (adversarial pass on 810826c)
+    if 'sg-io' in (getattr(app, '_bg_busy', None) or ()):
+        return
     widgets = (getattr(app, 'sg_channel_widgets', None) or {}).get(ch)
     if widgets is None:
         return
-    widgets['output'].set(not off)
-    app._sg_set_output_button(ch, not off)
+    try:
+        widgets['output'].set(not off)
+        app._sg_set_output_button(ch, not off)
+    except Exception:
+        pass        # the drain's status line and alarm must still run
 
 
 def cam_sweep_blocks(app, action, parent=None):
@@ -12454,12 +12474,18 @@ class InstrumentControlGUI:
                         # the #65 sweep does (a wedged 4055B can take a
                         # write and do nothing): the OUTP? every connect
                         # makes, echo-checked. No drain first (PR #544
-                        # review): it is not bench-verified on the 4055B,
-                        # and a refused read only raises the alarm.
+                        # review): it is not bench-verified on the 4055B.
+                        # Asked twice, and OFF believed only when both
+                        # replies say so: a late reply to the box's own
+                        # timed-out OUTP? passes the echo check, and the
+                        # second read gets the first one's own reply
+                        # (adversarial pass on 810826c)
                         try:
-                            if sg.get_output_dict(
-                                    ch, check_echo=True).get('state'):
-                                errors.append("output still reads ON")
+                            for _ in range(2):
+                                if sg.get_output_dict(
+                                        ch, check_echo=True).get('state'):
+                                    errors.append("output still reads ON")
+                                    break
                         except Exception as e:
                             errors.append(f"OFF not read back: {e}")
                     off = not errors
@@ -12471,13 +12497,30 @@ class InstrumentControlGUI:
                         if pre_amp is None:
                             staged = (last_level, "its amplitude before "
                                                   "the sweep could not be "
-                                                  "read")
+                                                  "read", True)
                         else:
+                            # believed only when read back, as OFF is: a
+                            # swallowed write would leave the last level
+                            # staged under a status that says otherwise
                             try:
                                 sg.set_basic_wave(ch, AMP=float(pre_amp))
+                                # BSWV? right after a write is slow
+                                # (README): settle, as the #65 sweep does
+                                time.sleep(0.2)
+                                got = _cam_step_num(sg.get_basic_wave_dict(
+                                    ch, check_echo=True), 'AMP')
+                                if got is None or not math.isclose(
+                                        got, pre_amp, rel_tol=1e-3,
+                                        abs_tol=1e-3):
+                                    staged = (last_level, (
+                                        f"{pre_amp:g} Vpp was sent back but "
+                                        f"the generator reads "
+                                        + (f"{got:g} Vpp" if got is not None
+                                           else "no amplitude")), False)
                             except Exception as e:
                                 staged = (last_level, f"setting {pre_amp:g} "
-                                                      f"Vpp back failed: {e}")
+                                                      f"Vpp back failed: {e}",
+                                          False)
                 finally:
                     if lock is not None:
                         lock.release()

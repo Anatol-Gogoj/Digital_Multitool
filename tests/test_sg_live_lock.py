@@ -492,11 +492,12 @@ SG_WRITERS = {
     # _sldea_live_ch before every write instead; without it they do not
     # check at all.
     # #521: after its levels it zeroes its own channel (0 V, output OFF),
-    # done, Stop or error, unless a LIVE run has claimed that channel
-    # (tests/test_cam_step_zero.py)
+    # done, Stop or error, unless a LIVE run has claimed that channel; an
+    # amplitude sweep sets its pre-sweep amplitude back once OFF reads
+    # back (PR #544 review) (tests/test_cam_step_zero.py)
     'gui.InstrumentControlGUI._cam_seq_worker': (
         'worker', 'Webcam stepped sweep: the levels, then its zero',
-        {'set_basic_wave': 1, 'set_offset': 1, 'set_output': 1}),
+        {'set_basic_wave': 2, 'set_offset': 1, 'set_output': 1}),
     'gui.InstrumentControlGUI._cam_timed_worker': (
         'worker', 'Webcam timed capture: its burst trigger',
         {'burst_trigger': 1}),

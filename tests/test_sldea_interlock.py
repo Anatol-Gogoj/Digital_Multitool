@@ -141,6 +141,14 @@ class _FakeSG:
     def burst_trigger(self, channel):
         self._rec('burst_trigger', channel)
 
+    def get_output_dict(self, channel, check_echo=False):
+        # A read, not recorded: the OUTP? the Webcam stepped capture's box
+        # and zero read-back make (#521), answering the last set_output
+        ons = [w[3][0] for w in self.writes
+               if w[1] == 'set_output' and w[2] == channel]
+        return {'state': bool(ons and ons[-1]), 'load': 'HZ',
+                'polarity': 'NOR'}
+
 
 class _MB:
     """tkinter.messagebox stand-in: records (kind, title, message, kw) and
@@ -967,6 +975,7 @@ def test_the_sweep_leaves_a_live_runs_other_channel_alone():
         assert [w[1:] for w in app.sg.writes[3:]] == [
             ('set_offset', 1, (0.0,)), ('set_output', 1, (False,))]
         assert events[-1][0] == 'done', events
+        assert events[-1][4] is True and events[-1][5] is True, events
 
 
 def test_the_timed_capture_never_fires_a_trigger_on_a_live_channel():
@@ -1013,7 +1022,11 @@ def test_end_to_end_a_real_sweep_holds_off_a_live_run_until_it_stops():
         # (#521), all before the run began
         assert [w[1:] for w in app.sg.writes] == [
             ('set_basic_wave', 1, ({'OFST': 2.5},)),
-            ('set_offset', 1, (0.0,)), ('set_output', 1, (False,))],             app.sg.writes
+            ('set_offset', 1, (0.0,)), ('set_output', 1, (False,))], \
+            app.sg.writes
+        # and read OFF back: the zero went through
+        [evt] = [e for e in _drain(app.cam_seq_queue) if e[0] == 'stopped']
+        assert evt[4] is True and evt[5] is True, evt
 
 
 def test_end_to_end_a_stalled_write_holds_off_the_next_capture_and_the_run():
@@ -1045,6 +1058,9 @@ def test_end_to_end_a_stalled_write_holds_off_the_next_capture_and_the_run():
         assert app.worker_done.wait(5) and app._sldea_live_ch == 1
         assert [w[1:3] for w in app.sg.writes] == [
             ('set_basic_wave', 1), ('set_offset', 1), ('set_output', 1)]
+        [evt] = [e for e in _drain(app.cam_seq_queue)
+                 if e[0] in ('stopped', 'done', 'error')]
+        assert evt[0] == 'stopped' and evt[4] is True, evt
 
 
 def test_the_live_claim_lasts_until_the_trek_is_zeroed_abort_included():

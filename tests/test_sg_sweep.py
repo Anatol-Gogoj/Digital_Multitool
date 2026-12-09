@@ -1668,7 +1668,8 @@ def test_reconnect_is_refused_while_a_sweep_owns_either_channel():
 def test_the_webcam_sweep_and_timed_trigger_refuse_the_sweeps_channel():
     """Refused before the preview is stopped or the camera is touched;
     the other channel still starts."""
-    with _tempfile.TemporaryDirectory() as tmp,             T._patched(T._MB({T.CAM_Q: True})) as mb:
+    with _tempfile.TemporaryDirectory() as tmp, \
+            T._patched(T._MB({T.CAM_Q: True})) as mb:
         app = T._App(tmp)
         app._sg_sweep_ch, app.sg_sweeping = 1, True
         app.cam_sg_ch = T._var('1')

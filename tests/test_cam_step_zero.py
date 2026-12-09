@@ -10,15 +10,17 @@ zeroed only a running SLDEA run's channel. What is pinned here:
 
 * Run sweep asks first, Enter = No, before the camera or the SG is
   touched. The box quotes the levels, the peak kV at the DEA and the
-  channel's output state, read from the generator just then (drained,
-  echo-checked, under the SG's I/O lock). No writes nothing and leaves
+  channel's output state, read from the generator just then (echo-checked,
+  under the SG's I/O lock, no drain: PR #544 review). No writes nothing and leaves
   the camera alone. A read that fails says so and says to treat the
   output as ON.
 * A finished, a stopped and a failed DC offset sweep each end with
   offset 0 V and output OFF on the generator, in that order, under one
   hold of the SG's I/O lock; the status line says so. An amplitude sweep
-  gets the output OFF only. A zero that fails still tries the output OFF,
-  and says NOT zeroed in the status line and in a box.
+  gets the output OFF, then (once OFF reads back) its pre-sweep amplitude
+  set back. A zero that fails still tries the output OFF, and says NOT
+  zeroed in the status line and in a box. The Signal Gen tab's Output
+  button follows what the zero left.
 * Stop shows "stopped" only once the worker has zeroed the channel.
 * Window close sets every channel a DC offset sweep was started on to
   0 V before both outputs go off, and while a sweep is still running it
@@ -148,9 +150,21 @@ class _Label:
             self.fg = foreground
 
 
+class _Bool:
+    def __init__(self, v):
+        self.v = v
+
+    def get(self):
+        return self.v
+
+    def set(self, v):
+        self.v = v
+
+
 class _App(T._App):
     """The interlock suite's stub app, with the real queue drain and
-    widgets that keep what they were told."""
+    widgets that keep what they were told, the Signal Gen tab's output
+    switch and button included."""
     _drain_cam_queue = G._drain_cam_queue
 
     def __init__(self, tmp, sg=None, **kw):
@@ -159,6 +173,13 @@ class _App(T._App):
         self.status_bar = _Label()
         self.cam_seq_btn = _Label()
         self.cam_seq_status = _Label()
+        # the panel shows ON (red) until the zero says otherwise
+        self.sg_channel_widgets = {1: {'output': _Bool(True)},
+                                   2: {'output': _Bool(True)}}
+        self.buttons = []
+
+    def _sg_set_output_button(self, ch, on):
+        self.buttons.append((ch, on))
 
 
 def _pump(app, until, timeout=10.0):
@@ -230,11 +251,12 @@ def test_the_box_quotes_the_output_state_read_now():
             assert says in msg, msg
             assert "from 0 to 5 V (6 levels)" in msg, msg
             assert "up to 5 kV at the DEA" in msg, msg
-            # drained first, then each read echo-checked, all under the lock
-            assert [r[0] for r in app.sg.reads] == ['drain', 'OUTP?',
+            # no drain (PR #544 review), each read echo-checked, all under
+            # the lock
+            assert [r[0] for r in app.sg.reads] == ['OUTP?',
                                                     'BSWV?'], app.sg.reads
             assert all(r[-1] for r in app.sg.reads), app.sg.reads
-            assert all(r[2] for r in app.sg.reads[1:]), app.sg.reads
+            assert all(r[2] for r in app.sg.reads), app.sg.reads
 
 
 def test_a_read_that_fails_says_so_and_says_treat_it_as_on():
@@ -249,7 +271,7 @@ def test_a_read_that_fails_says_so_and_says_treat_it_as_on():
         assert "Treat it as ON" in msg, msg
         # BSWV? is not asked after a failed OUTP?: a lower bound only
         assert "at least 2.5 kV" in msg and "front panel" in msg, msg
-        assert [r[0] for r in sg.reads] == ['drain', 'OUTP?'], sg.reads
+        assert [r[0] for r in sg.reads] == ['OUTP?'], sg.reads
         assert sg.writes == []
 
 
@@ -265,7 +287,12 @@ def test_the_peak_follows_the_waveform_read():
     # amplitude sweep: |offset| + half the largest amplitude
     msg = T_(1, 'AMP', [1.0, 4.0], on, {'WVTP': 'SINE', 'OFST': -0.5})
     assert "amplitude from 1 to 4 Vpp" in msg and "up to 2.5 kV" in msg, msg
-    assert "output is switched OFF. Its offset" in msg, msg
+    # its amplitude unread: the last one stays staged, and the box says so
+    assert "output is switched OFF. Its amplitude could not be read" in msg
+    assert "stays staged" in msg, msg
+    msg = T_(1, 'AMP', [1.0, 4.0], on,
+             {'WVTP': 'SINE', 'OFST': 0.0, 'AMP': 0.5})
+    assert "amplitude is set back to 0.5 Vpp (read now)" in msg, msg
     # missing parts give a lower bound, NOISE and unknown types none
     msg = T_(1, 'OFST', [3.0], on, {'WVTP': 'SQUARE'})
     assert "at least 3 kV" in msg and "amplitude could not be read" in msg
@@ -348,11 +375,16 @@ def test_a_finished_sweep_ends_at_0v_and_output_off():
             ('set_basic_wave', 1, ({'OFST': 2.0},))] + ZERO_1, app.sg.writes
         # both zero writes under one hold of the lock, taken by the
         # worker; the level writes take only the driver's own
-        assert [w[3] for w in app.sg.writes] == [False, False, True, True],             app.sg.writes
+        assert [w[3] for w in app.sg.writes] == [False, False, True, True], \
+            app.sg.writes
         assert app.sg.offset[1] == 0.0 and app.sg.state[1] is False
-        # OFF read back after the writes, drained, echo-checked, locked
-        assert [r[0] for r in app.sg.reads[-2:]] == ['drain', 'OUTP?']
+        # OFF read back after the writes, echo-checked, locked, no drain
+        assert 'drain' not in [r[0] for r in app.sg.reads], app.sg.reads
+        assert app.sg.reads[-1][0] == 'OUTP?'
         assert app.sg.reads[-1][2] is True and app.sg.reads[-1][3] is True
+        # the Signal Gen tab's Output button follows: OFF
+        assert app.sg_channel_widgets[1]['output'].get() is False
+        assert app.buttons == [(1, False)], app.buttons
         text = app.cam_seq_status.text
         assert text.startswith("Capture complete: 2 shots"), text
         assert "(read back)" in text, text
@@ -389,6 +421,7 @@ def test_a_stopped_sweep_ends_at_0v_and_output_off_and_says_so_after():
         assert text.startswith("Capture stopped after 0 of 3 shots"), text
         assert "SG CH1 set to 0 V, output OFF" in text, text
         assert mb.titles() == [CAM_Q], mb.calls
+        assert app.buttons == [(1, False)], app.buttons
 
 
 def test_a_failed_sweep_ends_at_0v_and_output_off():
@@ -405,6 +438,7 @@ def test_a_failed_sweep_ends_at_0v_and_output_off():
         assert text.startswith("Capture failed: VI_ERROR_TMO"), text
         assert "SG CH1 set to 0 V, output OFF" in text, text
         assert mb.titles() == [CAM_Q], mb.calls
+        assert app.buttons == [(1, False)], app.buttons
 
 
 def test_a_failed_first_write_still_zeroes():
@@ -418,21 +452,83 @@ def test_a_failed_first_write_still_zeroes():
         assert _calls(sg) == ZERO_1, sg.writes
 
 
-def test_an_amplitude_sweep_gets_the_output_off_only():
+def test_an_amplitude_sweep_ends_output_off_then_its_amplitude_back():
+    """Owner's decision on the PR #544 review: output OFF, OFF read back,
+    then the amplitude the box read set back with the same BSWV AMP write,
+    all under the worker's one lock hold. No 0 V: the offset is the
+    operator's."""
     mb = T._MB({CAM_Q: True})
     with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
         app = _App(tmp, sg=_SG(state=True, bswv={'WVTP': 'SINE',
-                                                 'OFST': 0.0}))
+                                                 'OFST': 0.0, 'AMP': 0.5}))
         _start(app, levels='1 2', param='Amplitude (Vpp)', ch='2')
         _finish(app)
         assert _calls(app.sg) == [
             ('set_basic_wave', 2, ({'AMP': 1.0},)),
             ('set_basic_wave', 2, ({'AMP': 2.0},)),
-            ('set_output', 2, (False,))], app.sg.writes
-        assert "SG CH2 output OFF" in app.cam_seq_status.text
+            ('set_output', 2, (False,)),
+            ('set_basic_wave', 2, ({'AMP': 0.5},))], app.sg.writes
+        # the zero's writes under the worker's lock hold
+        assert [w[3] for w in app.sg.writes[2:]] == [True, True]
+        # the amplitude goes back only after OFF was read back
+        reads = [r for r in app.sg.reads if r[0] == 'OUTP?']
+        assert len(reads) == 2, app.sg.reads        # the box's, the zero's
+        text = app.cam_seq_status.text
+        assert "SG CH2 output OFF (read back), amplitude set back to " \
+               "0.5 Vpp" in text, text
+        assert app.cam_seq_status.fg == gui.uc.TEXT_OK
+        assert mb.titles() == [CAM_Q], mb.calls
+        assert app.buttons == [(2, False)], app.buttons
         # an amplitude sweep marks no channel for the close's 0 V
         assert not getattr(app, '_cam_seq_ofst_chs', None)
 
+
+def test_an_amplitude_not_set_back_says_it_is_still_staged():
+    """Its pre-sweep amplitude unread, or the write back failing: the
+    output still reads OFF, so no alarm box, but the status line says the
+    last amplitude is staged, in the alert color."""
+    for name, bswv, fail_after in (
+            ('unread', {'WVTP': 'SINE', 'OFST': 0.0}, None),
+            ('write fails', {'WVTP': 'SINE', 'OFST': 0.0, 'AMP': 0.5}, 2)):
+        mb = T._MB({CAM_Q: True})
+        with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
+            sg = _SG(state=True, bswv=bswv)
+            if fail_after is not None:
+                sg.fail, sg.fail_after = {'set_basic_wave'}, fail_after
+            app = _App(tmp, sg=sg)
+            _start(app, levels='1 3', param='Amplitude (Vpp)')
+            _finish(app)
+            assert [c[0] for c in _calls(sg)] == [
+                'set_basic_wave', 'set_basic_wave', 'set_output'], name
+            text = app.cam_seq_status.text
+            assert "SG CH1 output OFF (read back), but its last amplitude, " \
+                   "3 Vpp, is still staged" in text, (name, text)
+            assert app.cam_seq_status.fg == gui.uc.TEXT_ALERT, name
+            assert mb.titles('showerror') == [], (name, mb.calls)
+            assert app.buttons == [(1, False)], (name, app.buttons)
+
+
+def test_an_amplitude_goes_back_only_to_an_output_read_back_off():
+    """The amplitude before the sweep can be larger than its last level,
+    so it is never written to an output that may still be ON."""
+    for setup in (lambda sg: setattr(sg, 'stuck_on', True),
+                  lambda sg: sg.fail.add('set_output')):
+        mb = T._MB({CAM_Q: True})
+        with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
+            sg = _SG(state=True, bswv={'WVTP': 'SINE', 'OFST': 0.0,
+                                       'AMP': 8.0})
+            app = _App(tmp, sg=sg)
+            sg.on_write = (lambda call, ch, args, sg=sg, setup=setup:
+                           setup(sg) if call == 'set_basic_wave' else None)
+            _start(app, levels='1', param='Amplitude (Vpp)')
+            _finish(app)
+            assert ('set_basic_wave', 1, ({'AMP': 8.0},)) not in _calls(sg)
+            assert "SG CH1 NOT zeroed" in app.cam_seq_status.text
+            assert "check its amplitude" in app.cam_seq_status.text
+            assert mb.titles('showerror') == [gui.CAM_STEP_NOT_ZEROED]
+            # OFF not confirmed: the panel shows ON, energized
+            assert app.sg_channel_widgets[1]['output'].get() is True
+            assert app.buttons == [(1, True)], app.buttons
 
 def test_a_zero_that_fails_still_tries_output_off_and_raises_the_alarm():
     for fail, tried in (({'set_offset'}, ['set_offset', 'set_output']),
@@ -652,6 +748,7 @@ def test_an_sg_disconnected_mid_sweep_raises_the_alarm():
         assert _calls(first) == [('set_basic_wave', 1, ({'OFST': 1.0},))]
         assert "the generator is disconnected" in app.cam_seq_status.text
         assert mb.titles('showerror') == [gui.CAM_STEP_NOT_ZEROED]
+        assert app.buttons == [(1, True)], app.buttons
 
 
 def test_a_live_claim_after_the_last_level_is_left_to_the_run():
@@ -668,6 +765,8 @@ def test_a_live_claim_after_the_last_level_is_left_to_the_run():
         assert [c[0] for c in _calls(app.sg)] == ['set_basic_wave'] * 2
         assert "left to the LIVE SLDEA run" in app.cam_seq_status.text
         assert mb.titles('showerror') == []
+        # the zero never touched the output: the panel is left alone
+        assert app.buttons == [], app.buttons
 
 
 def test_a_failed_bswv_read_gives_a_lower_bound():

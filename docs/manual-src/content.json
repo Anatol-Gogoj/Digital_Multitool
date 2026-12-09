@@ -1427,7 +1427,7 @@
    },
    {
     "label": "Stepped capture (Run sweep)",
-    "what": "Sets the chosen sig-gen channel to each voltage (start/stop/step or an explicit list), waits the dwell, saves a photo per level. Run sweep asks first (Enter = No): the levels, the peak kV at the DEA if the channel feeds the Trek, and the channel's output state read from the generator just then. When the sweep finishes, is stopped or fails, it sets the channel to 0 V and switches its output OFF (an Amplitude sweep gets the output OFF only), and the status line says so. Closing the window also sets a channel a DC offset sweep used to 0 V before both outputs go off."
+    "what": "Sets the chosen sig-gen channel to each voltage (start/stop/step or an explicit list), waits the dwell, saves a photo per level. Run sweep asks first (Enter = No): the levels, the peak kV at the DEA if the channel feeds the Trek, and the channel's output state read from the generator just then. When the sweep finishes, is stopped or fails, it sets the channel to 0 V and switches its output OFF, and the status line says so. An Amplitude sweep keeps its offset: it switches the output OFF and then sets back the amplitude the channel had before the sweep. Closing the window also sets a channel a DC offset sweep used to 0 V before both outputs go off."
    },
    {
     "label": "log focus CSV",

@@ -683,10 +683,11 @@ def cam_step_read(sg, ch):
     (#521), as (outp, bswv, error).
 
     The reads are the two `_sg_fetch_channel` makes at every connect and
-    Read Instrument (OUTP?, then BSWV?), drained and echo-checked under one
-    hold of the SG's I/O lock, as the #65 sweep's read-backs are: the echo
-    check refuses a reply to another query, and the drain first discards a
-    late reply that the echo check cannot tell apart. A failed OUTP? gives
+    Read Instrument (OUTP?, then BSWV?), echo-checked under one hold of the
+    SG's I/O lock: the echo check refuses a reply to another query. There
+    is no drain before them (PR #544 review): `_drain` on the 4055B is not
+    bench-verified yet (BENCH_TEST section T, #369), and a refused read
+    only makes the box say to treat the output as ON. A failed OUTP? gives
     outp None and its error, and BSWV? is then not asked (a dead link would
     only add its timeout). A failed BSWV? gives bswv None.
 
@@ -696,7 +697,6 @@ def cam_step_read(sg, ch):
     outp = bswv = error = None
     try:
         with _io_lock(sg):
-            sg._drain()
             outp = sg.get_output_dict(ch, check_echo=True)
             try:
                 bswv = sg.get_basic_wave_dict(ch, check_echo=True)
@@ -815,26 +815,62 @@ def cam_step_text(ch, key, values, outp, bswv, error=None):
     if ofst:
         parts.append(f"When the sweep ends (done, Stop or an error), CH{ch} "
                      f"is set to 0 V and its output switched OFF.")
+    elif amp is not None:
+        parts.append(f"When the sweep ends (done, Stop or an error), CH{ch} "
+                     f"output is switched OFF, then its amplitude is set back "
+                     f"to {amp:g} Vpp (read now). Its offset stays as set.")
     else:
         parts.append(f"When the sweep ends (done, Stop or an error), CH{ch} "
-                     f"output is switched OFF. Its offset and last amplitude "
-                     f"stay as set.")
+                     f"output is switched OFF. Its amplitude could not be "
+                     f"read now, so the last amplitude stays staged behind "
+                     f"the OFF output. Its offset stays as set.")
     parts.append("Run the sweep?")
     return "\n\n".join(parts)
 
 
-def cam_step_zero_note(ch, key, errors):
+def cam_step_zero_note(ch, key, errors, amp=None, staged=None):
     """(text, ok) for the status line once a stepped capture has zeroed
     its channel (#521): 0 V then output OFF for an offset sweep, output
-    OFF for an amplitude sweep, and OFF read back. `errors` are the writes
-    that failed, or the read-back that did not confirm OFF."""
+    OFF then the pre-sweep amplitude back for an amplitude sweep, and OFF
+    read back. `errors` are the writes that failed, or the read-back that
+    did not confirm OFF. `amp` is the amplitude set back; `staged` is
+    (last amplitude, why) when it was not set back.
+
+    ok is True when all of it went through, False when the channel is NOT
+    zeroed (the alarm), and None when the output reads OFF but the last
+    amplitude is still staged behind it: no alarm, but the status line
+    says so, because the Signal Gen tab's Output ON box quotes the panel's
+    amplitude, not the generator's."""
     if errors:
-        return (f"SG CH{ch} NOT zeroed ({'; '.join(errors)}): set it to 0 V "
-                f"and its output OFF on the Signal Gen tab", False)
+        fix = ("set it to 0 V and its output OFF" if key == 'OFST' else
+               "switch its output OFF and check its amplitude")
+        return (f"SG CH{ch} NOT zeroed ({'; '.join(errors)}): {fix} on the "
+                f"Signal Gen tab", False)
     if key == 'OFST':
         return f"SG CH{ch} set to 0 V, output OFF (read back)", True
-    return (f"SG CH{ch} output OFF (read back; the amplitude was stepped, "
-            f"its offset is as set)"), True
+    if staged is None:
+        return (f"SG CH{ch} output OFF (read back), amplitude set back to "
+                f"{amp:g} Vpp; its offset is as set"), True
+    last, why = staged
+    return (f"SG CH{ch} output OFF (read back), but its last amplitude, "
+            f"{last:g} Vpp, is still staged ({why}): set the amplitude on "
+            f"the Signal Gen tab before the next Output ON"), None
+
+
+def cam_step_panel(app, ch, off):
+    """Make the Signal Gen tab's Output button tell what the stepped
+    capture's zero left on CH`ch` (PR #544 review), as the #65 sweep's end
+    does: OFF read back shows OFF; a zero that was tried and not confirmed
+    shows ON in the energized color, whatever it showed before. `off` None
+    (the zero never touched the output) changes nothing. A module function
+    reading the app with getattr, so stub apps need nothing new."""
+    if off is None:
+        return
+    widgets = (getattr(app, 'sg_channel_widgets', None) or {}).get(ch)
+    if widgets is None:
+        return
+    widgets['output'].set(not off)
+    app._sg_set_output_button(ch, not off)
 
 
 def cam_sweep_blocks(app, action, parent=None):
@@ -10643,7 +10679,8 @@ class InstrumentControlGUI:
                     "camera. Run sweep asks first (Enter = No), quoting the "
                     "output state read from the generator. When the sweep "
                     "ends, is stopped or fails, it sets the channel to 0 V "
-                    "and its output OFF (output OFF only for Amplitude).")
+                    "and its output OFF (Amplitude: output OFF, then the "
+                    "amplitude it had before).")
         ttk.Label(st, text="param").grid(row=0, column=2, sticky='w', padx=(8, 0))
         self.cam_sg_param = ttk.Combobox(st, width=12, state='readonly',
                                          values=['DC offset (V)', 'Amplitude (Vpp)'])
@@ -12304,32 +12341,39 @@ class InstrumentControlGUI:
                 break
         save_dir = self.cam_dir_var.get().strip() or '.'
         save_prefix = self.cam_prefix_var.get().strip() or 'cap'
+        # the amplitude the box quoted, set back when an amplitude sweep ends
+        pre_amp = _cam_step_num(bswv, 'AMP') if key == 'AMP' else None
         self.cam_seq_thread = threading.Thread(
             target=self._cam_seq_worker,
             args=(ch, key, values, dwell, csv_path, save_dir, save_prefix,
                   spec),
+            kwargs={'pre_amp': pre_amp},
             daemon=True)
         self.cam_seq_thread.start()
         self.root.after(50, self._drain_cam_queue)
 
     def _cam_seq_worker(self, ch, key, values, dwell, csv_path,
-                        save_dir, save_prefix, spec):
+                        save_dir, save_prefix, spec, pre_amp=None):
         """Background: set the sig-gen param, dwell, capture, optional focus.
 
         Once it has tried to write a level, it ends by zeroing CH`ch`, done,
         Stop or error alike (#521): 0 V, then output OFF, the two writes
         ■ Abort makes, then OFF read back, under one hold of the SG's I/O
-        lock. An amplitude
-        sweep gets the output OFF only: its offset is the operator's, and
-        the level it stepped is the amplitude. Before that it used to leave
-        the last level on the channel (5 kV by default with the output ON),
-        and a staged level behind an OFF output came back at the next
-        Output ON. A channel a LIVE SLDEA run has claimed is never written,
-        the zero included: the run owns it and zeroes it when it ends."""
+        lock. An amplitude sweep gets no 0 V (its offset is the operator's,
+        and the level it stepped is the amplitude): output OFF, OFF read
+        back, then `pre_amp`, the amplitude the box read, set back with the
+        same BSWV AMP write each level made (owner's decision on the PR
+        #544 review), so the next Output ON does not bring the last, usually
+        largest, amplitude back. Before #521 it left the last level on the
+        channel (5 kV by default with the output ON), and a staged level
+        behind an OFF output came back at the next Output ON. A channel a
+        LIVE SLDEA run has claimed is never written, the zero included: the
+        run owns it and zeroes it when it ends."""
         tok = getattr(self, '_cam_seq_gen', None)
         alive = lambda: self.cam_seq_running and self._cam_seq_gen is tok
         rows = []
         wrote = stopped = False
+        last_level = None               # the last level tried, for the note
         failed = None
         shots = 0
         try:
@@ -12350,6 +12394,7 @@ class InstrumentControlGUI:
                                  f"{v:g}"))
                     return
                 wrote = True
+                last_level = float(v)
                 self.sg.set_basic_wave(ch, **{key: float(v)})
                 # dwell in small chunks so Stop stays responsive
                 end = time.monotonic() + dwell
@@ -12374,17 +12419,21 @@ class InstrumentControlGUI:
                     ('step', n + 1, len(values), f"{v:g} V", path, score))
         except Exception as e:
             failed = str(e)
-        note, ok = '', True
+        # off: True = OFF read back, False = the zero was tried and OFF is
+        # not confirmed, None = the zero never touched the output
+        note, ok, off = '', True, None
         if wrote:
             sg = self.sg
             if sg is None:
                 note, ok = cam_step_zero_note(
                     ch, key, ["the generator is disconnected"])
+                off = False
             elif getattr(self, '_sldea_live_ch', None) == ch:
                 note = (f"SG CH{ch} left to the LIVE SLDEA run that now "
                         f"drives it")
             else:
                 errors = []
+                staged = None
                 try:
                     lock = _io_lock(sg)
                     lock.acquire()
@@ -12404,21 +12453,39 @@ class InstrumentControlGUI:
                         # OFF is believed only when it is read back, as
                         # the #65 sweep does (a wedged 4055B can take a
                         # write and do nothing): the OUTP? every connect
-                        # makes, drained and echo-checked
+                        # makes, echo-checked. No drain first (PR #544
+                        # review): it is not bench-verified on the 4055B,
+                        # and a refused read only raises the alarm.
                         try:
-                            sg._drain()
                             if sg.get_output_dict(
                                     ch, check_echo=True).get('state'):
                                 errors.append("output still reads ON")
                         except Exception as e:
                             errors.append(f"OFF not read back: {e}")
+                    off = not errors
+                    if key == 'AMP' and off:
+                        # Only onto an output read back OFF: the amplitude
+                        # before the sweep can be larger than its last
+                        # level, so it never goes to an output that may
+                        # still be ON
+                        if pre_amp is None:
+                            staged = (last_level, "its amplitude before "
+                                                  "the sweep could not be "
+                                                  "read")
+                        else:
+                            try:
+                                sg.set_basic_wave(ch, AMP=float(pre_amp))
+                            except Exception as e:
+                                staged = (last_level, f"setting {pre_amp:g} "
+                                                      f"Vpp back failed: {e}")
                 finally:
                     if lock is not None:
                         lock.release()
-                note, ok = cam_step_zero_note(ch, key, errors)
+                note, ok = cam_step_zero_note(ch, key, errors, amp=pre_amp,
+                                              staged=staged)
         if failed is not None:
             self.cam_seq_queue.put(
-                ('error', f"{failed}. {note}" if note else failed, ok))
+                ('error', f"{failed}. {note}" if note else failed, ok, off))
             return
         if csv_path and rows:
             try:
@@ -12429,9 +12496,11 @@ class InstrumentControlGUI:
             except Exception:
                 pass
         if stopped:
-            self.cam_seq_queue.put(('stopped', shots, len(values), note, ok))
+            self.cam_seq_queue.put(('stopped', shots, len(values), note, ok,
+                                    off))
             return
-        self.cam_seq_queue.put(('done', len(values), csv_path, note, ok))
+        self.cam_seq_queue.put(('done', len(values), csv_path, note, ok,
+                                off))
 
     def _cam_worker_alive(self):
         """True while the stepped/timed capture worker is still running --
@@ -12472,9 +12541,11 @@ class InstrumentControlGUI:
                         foreground='black')
                 elif kind == 'done':
                     # the timed capture posts (done, total, csv); the
-                    # stepped capture adds its zero (note, ok)
+                    # stepped capture adds its zero (note, ok, off)
                     total, csv_path = evt[1], evt[2]
                     note, ok = (evt[3], evt[4]) if len(evt) > 4 else ('', True)
+                    if len(evt) > 5:
+                        cam_step_panel(self, self._cam_seq_ch, evt[5])
                     self.cam_seq_running = False
                     btn.config(text=idle)
                     msg = f"Capture complete: {total} shots"
@@ -12483,13 +12554,14 @@ class InstrumentControlGUI:
                     if note:
                         msg += f"; {note}"
                     status.config(text=msg, foreground=(
-                        uc.TEXT_OK if ok else uc.TEXT_ALERT))
+                        uc.TEXT_OK if ok is True else uc.TEXT_ALERT))
                     self.status_bar.config(text=msg)
                     final = True
-                    if not ok:
+                    if ok is False:
                         not_zeroed = note
                 elif kind == 'stopped':
-                    _, shots, total, note, ok = evt
+                    _, shots, total, note, ok, off = evt
+                    cam_step_panel(self, self._cam_seq_ch, off)
                     self.cam_seq_running = False
                     btn.config(text=idle)
                     msg = f"Capture stopped after {shots} of {total} shots"
@@ -12498,7 +12570,7 @@ class InstrumentControlGUI:
                     status.config(text=msg, foreground=uc.TEXT_ALERT)
                     self.status_bar.config(text=msg)
                     final = True
-                    if not ok:
+                    if ok is False:
                         not_zeroed = note
                 elif kind == 'error':
                     self.cam_seq_running = False
@@ -12506,7 +12578,9 @@ class InstrumentControlGUI:
                     status.config(text=f"Capture failed: {evt[1]}",
                                   foreground=uc.TEXT_ALERT)
                     final = True
-                    if len(evt) > 2 and not evt[2]:
+                    if len(evt) > 3:
+                        cam_step_panel(self, self._cam_seq_ch, evt[3])
+                    if len(evt) > 2 and evt[2] is False:
                         not_zeroed = evt[1]
         except queue.Empty:
             pass

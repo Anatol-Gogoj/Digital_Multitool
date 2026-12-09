@@ -881,7 +881,15 @@ def test_dc_to_dc_ignores_the_stored_amplitude_and_dc_to_sine_says_why():
     text = gui.sg_live_load_text(
         1, 'preset', held,
         {'wave': 'SINE', 'amp': 1.0, 'offset': 3.0, 'load': 'HZ'})
-    assert 'the 18 Vpp the generator holds runs around the old offset' in         text, text
+    assert ('the 18 Vpp (as set) the generator reports holding can run '
+            'around the old offset') in text, text
+    # the DC-amplitude reason only when it is the one unknown
+    dc = {'wave': 'DC', 'offset': 3.0, 'load': 'HZ'}
+    for new in ({'wave': 'NOISE', 'stdev': 0.2, 'mean': 0.0, 'load': 'HZ'},
+                {'wave': 'SINE', 'amp': 1.0, 'offset': 3.0, 'load': 'abc'}):
+        other = gui.sg_live_load_text(1, 'preset', dc, new)
+        assert 'did not report the amplitude' not in other, other
+        assert 'answer No unless you know them' in other, other
     blind = gui.sg_live_load_text(
         1, 'preset', {'wave': 'DC', 'offset': 3.0, 'load': 'HZ'},
         {'wave': 'SINE', 'amp': 1.0, 'offset': 3.0, 'load': 'HZ'})
@@ -972,7 +980,8 @@ def test_an_error_outside_the_guarded_steps_still_ends_the_load():
         app._sg_live_locked = gone
         _go(app, app.sg_load_preset)
         assert not app._sg_loading
-        assert "SG CH1 not loaded (error: window gone)" in             app.status_bar.text, app.status_bar.text
+        assert "SG CH1 not loaded (error: window gone)" in \
+            app.status_bar.text, app.status_bar.text
         assert app.sg.writes == [], app.sg.writes
 
 

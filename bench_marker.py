@@ -26,8 +26,10 @@ Keys match without regard to case or repeated spaces, and a UTF-8 byte
 order mark from a hand edit is dropped.
 
 On Linux the marker must be owned by root and writable by nobody else, or
-the machine stays view-only: a marker anyone can edit could point the app at
-any SG on the network.
+the machine stays view-only: the marker is what turns instrument control on,
+so an account that could write it could make any Linux PC a bench. Root
+ownership does not guard WHICH signal generator a bench opens: any account
+on a marked bench can point the app elsewhere with `SCPI_SG_LAN` below.
 
 `SCPI_SG_LAN` stays as a test override of the SG resource on a marked bench
 (empty disables the LAN attempt). It never unlocks instrument control on its
@@ -304,10 +306,10 @@ def view_only_note(cfg, platform=None):
                 + keep)
     if cfg.reason == REASON_UNSAFE:
         return (f"The bench marker {cfg.marker_path} is {cfg.detail}, so "
-                f"instrument control is off: a marker others can edit "
-                f"could point the app at any signal generator. It must be "
-                f"owned by root with mode 0644; re-running the installer "
-                f"writes it that way. " + keep)
+                f"instrument control is off: only root may mark a PC as "
+                f"an instrument bench. It must be owned by root with mode "
+                f"0644, in a folder only root can write; re-running the "
+                f"installer writes it that way. " + keep)
     return (f"Instrument control needs the bench marker {cfg.marker_path}, "
             f"and this machine has none, so it is not treated as an "
             f"instrument bench. " + install + " " + keep)

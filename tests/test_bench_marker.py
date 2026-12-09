@@ -304,6 +304,44 @@ def test_resolve_marker_must_be_root_owned_and_private():
         assert 'root' in bm.view_only_note(c), c
 
 
+def test_resolve_marker_in_a_writable_folder_is_unsafe():
+    """A safe file in a folder others can write is refused: whoever can
+    write the folder can swap the file. The temp marker always fails the
+    file check first, so lstat and stat are faked here."""
+    class St:
+        def __init__(self, uid, mode):
+            self.st_uid, self.st_mode = uid, mode
+    real_lstat, real_stat = os.lstat, os.stat
+    with _Tmp(marker=_marker()) as t:
+        folder = os.path.dirname(os.path.abspath(t.marker))
+        cases = ((St(0, 0o040777), 'writable'),
+                 (St(1000, 0o040755), 'not root'),
+                 (St(0, 0o040755), None))
+        for dir_st, want in cases:
+            def fake_lstat(path, *a, **k):
+                if path == t.marker:
+                    return St(0, 0o100644)
+                return real_lstat(path, *a, **k)
+
+            def fake_stat(path, *a, **k):
+                if isinstance(path, str) and \
+                        os.path.abspath(path) == folder:
+                    return dir_st
+                return real_stat(path, *a, **k)
+            os.lstat, os.stat = fake_lstat, fake_stat
+            try:
+                c = t.resolve(owner_check=True)
+            finally:
+                os.lstat, os.stat = real_lstat, real_stat
+            if want is None:
+                assert c.supported and c.sg_resource == SG_RES, c
+                continue
+            assert not c.supported and c.reason == bm.REASON_UNSAFE, c
+            assert c.detail.startswith('in a folder that is'), c
+            assert want in c.detail, (want, c)
+            assert 'only root may mark' in bm.view_only_note(c), c
+
+
 def test_wsl_detected_by_interop_and_environment():
     with _Tmp(marker=_marker()) as t:
         assert t.resolve().supported            # plain RHEL kernel string

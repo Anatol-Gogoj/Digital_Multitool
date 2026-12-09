@@ -292,8 +292,10 @@ def sg_levels_text(levels):
         text = (f"{wave}, {_volts_text(levels.get('amp'))} Vpp, "
                 f"offset {_volts_text(levels.get('offset'))} V")
     extra = []
-    if levels.get('load') is not None:
+    if levels.get('load') not in (None, ''):
         extra.append(f"load {sg_load_text(levels['load'])}")
+    elif 'load' in levels:
+        extra.append("load not read")     # never shown as a guessed value
     if levels.get('polarity'):
         extra.append(f"polarity {levels['polarity']}")
     return f"{text}; {', '.join(extra)}" if extra else text
@@ -10012,6 +10014,16 @@ class InstrumentControlGUI:
                     try:
                         sg._drain()
                         outp = sg.get_output_dict(ch, check_echo=True)
+                        # A driver that reports the state word as parsed
+                        # ('token', #522/#538) lets anything but ON or OFF
+                        # count as unread, not as OFF; without it 'state'
+                        # is all there is.
+                        token = outp.get('token')
+                        if token is not None and \
+                                str(token).upper() not in ('ON', 'OFF'):
+                            raise ValueError(
+                                f"C{ch}:OUTP? state {token!r} is neither "
+                                f"ON nor OFF")
                         on = bool(outp.get('state'))
                     except Exception as e:
                         return None, None, None, e

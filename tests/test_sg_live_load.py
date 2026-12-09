@@ -108,6 +108,22 @@ class _StatusLabel(S._Label):
         return self.text or ''
 
 
+class _TokenSG(S._FakeSG):
+    """The fake SG with #538's get_output_dict: 'token' is the state word
+    as parsed, 'state' True only for ON, and a load the reply did not
+    carry is None."""
+
+    def __init__(self, token='OFF', load='HZ'):
+        super().__init__()
+        self.token, self.outp_load = token, load
+
+    def get_output_dict(self, channel, check_echo=False):
+        out = super().get_output_dict(channel, check_echo)
+        out.update(token=self.token, state=self.token == 'ON',
+                   load=self.outp_load)
+        return out
+
+
 class _AliveThread:
     def is_alive(self):
         return True
@@ -554,11 +570,17 @@ def test_a_load_value_apply_cannot_parse_is_reported_and_ch2_still_goes():
                             'load': '50 ohm'},
                       '2': BOTH['2']}
         _go(app, app.sg_load_preset)
-        assert [c[1] for c in mb.calls] == ['Load Error'], mb.calls
+        # On main the Load parse raises outside Apply's try, and the load
+        # reports it ("Load Error", "bad value"); with #538 Apply refuses it
+        # in its own box ("Configuration Error", "see its message"). Either
+        # way one box, CH1 not sent, CH2 still sent.
+        titles = [c[1] for c in mb.calls]
+        assert titles in (['Load Error'], ['Configuration Error']), mb.calls
+        assert 'Load must be' in mb.calls[0][2], mb.calls
         assert app.sent(1) == [] and app.sent(2) == [CH2_SINE], \
             app.sg.writes
-        assert "SG CH1 not sent (bad value: Load must be" in \
-            app.status_bar.text, app.status_bar.text
+        assert "SG CH1 not sent (" in app.status_bar.text, \
+            app.status_bar.text
         assert app.status_bar.text.endswith('SG CH2 sent'), \
             app.status_bar.text
         assert not app._sg_loading
@@ -909,6 +931,42 @@ def test_bounds_never_print_low_or_crash_on_odd_floats():
         {'wave': 'DC', 'offset': 1e308, 'amp': 1e308, 'load': '50'},
         {'wave': 'SINE', 'offset': 1e308, 'amp': 1e308,
          'load': '50'}) is None
+
+
+def test_a_state_word_that_is_neither_on_nor_off_asks():
+    """#538's driver reads any state word but ON as state False and hands
+    the word over as 'token': a load must take that as unread."""
+    for token in ('', 'C1:OUTP', 'ONX'):
+        with _patched(S._MB({LIVE_Q: False})) as mb:
+            app = _App()
+            app.sg = _TokenSG(token=token)
+            app.preset = DC_HALF
+            _go(app, app.sg_load_preset)
+            text = _questions(mb, LIVE_Q)[0][2]
+            assert "output state could not be read" in text, text
+            assert "is neither ON nor OFF" in text, text
+            assert app.sg.writes == [], app.sg.writes
+    with _patched(S._MB()) as mb:            # OFF with a token: no question
+        app = _App()
+        app.sg = _TokenSG(token='OFF')
+        app.preset = DC_HALF
+        _go(app, app.sg_load_preset)
+        assert mb.calls == [] and app.sent(1), (mb.calls, app.sg.writes)
+
+
+def test_an_unread_load_is_never_shown_or_bounded_as_high_z():
+    """#538's driver gives load None when the reply does not carry it."""
+    with _patched(S._MB({LIVE_Q: False})) as mb:
+        app = _App()
+        app.sg = _TokenSG(token='ON', load=None)
+        app.sg.state[1] = {'WVTP': 'SINE', 'AMP': 2.0, 'OFST': 0.0}
+        app.sg_channel_widgets[1]['load'].set('')   # #538 blanks it too
+        app.preset = {'1': {'waveform': 'DC', 'offset_v': 0.5}}
+        _go(app, app.sg_load_preset)
+        text = _questions(mb, LIVE_Q)[0][2]
+        assert 'Now:  SINE, 2 Vpp, offset 0 V; load not read' in text, text
+        assert 'High-Z' not in text.split('New:')[0], text
+        assert 'While it is written:  cannot be bounded' in text, text
 
 
 def test_an_unknown_current_state_cannot_be_bounded():

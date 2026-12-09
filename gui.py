@@ -776,6 +776,12 @@ def sg_output_on_text(channel, data, error=None):
     elif load == 'HZ':
         lines.append(f"  Peak: {volts(peak)} = {peak + 0.0:.6g} kV at the DEA "
                      f"if this channel feeds the Trek")
+    elif not load:
+        lines.append(f"  Peak: {volts(peak)} as set, but the load was not "
+                     f"read. If Load is a resistive value, the level into an "
+                     f"input of higher impedance can be higher, so more than "
+                     f"{peak + 0.0:.6g} kV at the DEA may be possible: check "
+                     f"Load on the front panel")
     else:
         lines.append(f"  Peak: {volts(peak)} as set for the load below. Into "
                      f"an input of higher impedance than that load the level "
@@ -784,7 +790,7 @@ def sg_output_on_text(channel, data, error=None):
                      f"possible: set Load to {SG_LOAD_HIGHZ} first")
     lines.append("  Load: " + (SG_LOAD_HIGHZ if load == 'HZ'
                                else f"{load} ohm" if load else "not read"))
-    lines.append(f"  Polarity: {outp.get('polarity', 'not read')}")
+    lines.append(f"  Polarity: {outp.get('polarity') or 'not read'}")
     burst = data.get('burst')
     state = (str(burst.get('STATE', '')).upper()
              if isinstance(burst, dict) else '')

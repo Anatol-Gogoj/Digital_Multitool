@@ -422,6 +422,27 @@ def test_a_resistive_load_gives_no_kv_figure_as_the_level():
     assert "doubl" not in text.lower() and "twice" not in text.lower()
 
 
+def test_a_load_or_polarity_not_read_is_said_not_guessed():
+    """#538 makes get_output_dict give None for a missing or malformed LOAD
+    or PLRT (main gives 'HZ'/'NOR'). None prints as "not read", and an
+    unread load gets no High-Z kV figure as the level."""
+    bswv = {'WVTP': 'SINE', 'AMP': 10.0, 'OFST': 0.0}
+    for outp in ({'state': False, 'load': None, 'polarity': None},
+                 {'state': False}):
+        text = _text(bswv, outp)
+        assert "Load: not read" in text, (outp, text)
+        assert "Polarity: not read" in text, (outp, text)
+        assert "None" not in text, (outp, text)
+        assert "= 5 kV" not in text, (outp, text)
+        assert "the load was not read" in text, (outp, text)
+        assert "more than 5 kV at the DEA may be possible" in text, text
+        assert "check Load on the front panel" in text, text
+        assert "the load below" not in text, text
+    text = _text(bswv, {'state': False, 'load': 'HZ', 'polarity': None})
+    assert "Peak: 5 V = 5 kV at the DEA" in text, text
+    assert "Polarity: not read" in text and "None" not in text, text
+
+
 def test_load_burst_arb_and_an_output_already_on_are_named():
     sg = _FakeSG(bswv={'WVTP': 'ARB', 'AMP': 2.0, 'OFST': 0.0},
                  outp={'state': True, 'load': 'HZ', 'polarity': 'INVT'},

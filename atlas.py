@@ -81,6 +81,11 @@ PREVIEW_NOTICE = 'Layout preview: no card opens a tool yet.'
 TYPING_LINE = 'Typing detected: use Space or the mouse.'
 NOT_WIRED = 'Not wired yet: would open {what}.'
 RESULTS_HEADING = 'Matching tasks, best first'
+ANYTHING_ELSE = ('For anything other than a run, press its own Stop, then '
+                 'Output OFF on the Signal Gen tab.')
+CLOSE_NOT_A_STOP = ('Closing the instrument app ("Lab Instrument Control") '
+                    'also tries to switch both SG outputs off. Do not count '
+                    'on it.')
 BENCH_ONLY_REASON = 'Instrument control runs on the bench PC.'
 NOT_READY_REASON = 'Press Enter to see why.'
 NO_CHECKOUT = 'No checkout is open on this bench.'
@@ -1475,9 +1480,8 @@ class SomethingWrongBox(Box):
         self.heading(title)
         for line in strip_lines():
             self.line(line)
-        self.line('Closing SCPI Control also tries to switch both signal '
-                  'generator outputs off. Do not count on it.',
-                  color=uc.TEXT_ALERT, icon=True)
+        self.line(ANYTHING_ELSE)
+        self.line(CLOSE_NOT_A_STOP, color=uc.TEXT_ALERT, icon=True)
         self.show(self.button('Close (Esc)', self.close))
 
 

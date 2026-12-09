@@ -102,7 +102,7 @@ CARD_TABLE = {
     'siggen_trek': ('Sends your generator wave to the Trek: 1 V is 1 kV.',
                     'Stop on a breakdown. Only the standard test does.',
                     None, 'hv'),
-    'lv_device': ('Runs low-voltage work on SG CH2; the Trek stays off.',
+    'lv_device': ('Runs low-voltage work on SG CH2, with Trek HV off.',
                   'Use SG CH1. That one drives the Trek.',
                   'Never connect a device to the Trek\'s HV lead.',
                   'low_voltage'),
@@ -112,7 +112,7 @@ CARD_TABLE = {
                        'Stop on a breakdown. Only the standard test does.',
                        None, 'hv'),
     'board_measure': ('Reads force, current and chain voltage.',
-                      'Make HV. Set the Trek at its own panel.', None,
+                      'Make HV. The Trek chain row is HV, from SG CH1.', None,
                       'mixed'),
     'instrument_by_hand': ('Opens the scope, DMM, LCR or DC supply tab.',
                            'Switch the DC supply off when the app closes.',
@@ -419,7 +419,7 @@ def test_reason_lines():
     r = ac.search(CAT, 'trek')
     reasons = {row.item_id: row.reason for row in r.rows}
     assert reasons['board_measure'] == \
-        'The board does not drive the Trek. It only measures.'
+        'The board only measures. In its Trek chain row, SG CH1 drives the Trek.'
     assert reasons['instrument_by_hand'] == \
         'One of its choices: SG CH1 (drives the Trek).'
     r = ac.search(CAT, 'drive')

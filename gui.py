@@ -375,23 +375,24 @@ def sg_change_bound(now, new):
 
 
 def sg_dc_amp_runs(now, new):
-    """True when a change from DC to a waveform with an amplitude runs
+    """True when a change from DC to a waveform with an amplitude can run
     the amplitude the DC channel still holds (WVTP lands before AMP)."""
-    return bool(now and now.get('wave') == 'DC' and new.get('wave')
-                and new['wave'] != 'DC')
+    return bool(now and now.get('wave') == 'DC'
+                and new.get('wave') in SG_FIELD_WAVEFORMS['amp'])
 
 
 def volts_up(value):
     """An upper bound printed with 3 significant figures, rounded UP so
     it never reads lower than the value: exact decimal arithmetic on the
     float's own value, so 0.30000000000000004 prints 0.301."""
+    value = float(value)
     if not math.isfinite(value) or value <= 0:
         return f"{value:g}"
-    exact = decimal.Decimal(value)       # the float's exact binary value
-    quantum = decimal.Decimal(1).scaleb(exact.adjusted() - 2)
-    up = exact.quantize(quantum, rounding=decimal.ROUND_CEILING)
-    return f"{float(up):.10g}" if float(up) >= value else \
-        f"{float(up) + float(quantum):.10g}"
+    with decimal.localcontext(decimal.Context(prec=28)):
+        exact = decimal.Decimal(value)   # the float's exact binary value
+        quantum = decimal.Decimal(1).scaleb(exact.adjusted() - 2)
+        up = exact.quantize(quantum, rounding=decimal.ROUND_CEILING)
+    return f"{float(up):.10g}"           # nearest double of up: >= value
 
 
 def sg_live_load_text(ch, source, now, new, read_error=None,
@@ -446,18 +447,23 @@ def sg_live_load_text(ch, source, now, new, read_error=None,
     bound = sg_change_bound(now, new)
     dc_amp = sg_dc_amp_runs(now, new)
     if bound is None:
+        # Name the held DC amplitude only when it is the one unknown: the
+        # same change with a known amplitude would be bounded.
+        only_amp = (dc_amp and now.get('amp') is None
+                    and sg_change_bound(dict(now, amp=0.0), new) is not None)
         why = ("the generator did not report the amplitude it holds in DC, "
-               "which runs when the waveform changes"
-               if dc_amp and now.get('amp') is None and now.get('offset')
-               is not None else
+               "which can run when the waveform changes"
+               if only_amp else
                "the current levels or Load were not read, or a level, Load "
                "or waveform cannot be used")
         lines.append(f"  While it is written:  cannot be bounded ({why}); "
-                     f"answer No unless you know them.")
+                     f"answer No unless you know "
+                     f"{'it' if only_amp else 'them'}.")
     elif steady is None or bound > steady:
-        held = (f" From DC the waveform changes first, so the "
-                f"{_volts_text(now.get('amp'))} Vpp the generator holds runs "
-                f"around the old offset until the new amplitude lands."
+        held = (f" From DC the waveform can change first, so the "
+                f"{_volts_text(now.get('amp'))} Vpp (as set) the generator "
+                f"reports holding can run around the old offset until the "
+                f"new amplitude lands."
                 if dc_amp else "")
         lines.append(f"  While it is written:  up to {volts_up(bound)} V at a "
                      f"High-Z input ({volts_up(bound)} kV at the DEA if CH{ch} "

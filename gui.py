@@ -29,6 +29,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext, simpledialog
 from tkinter import font as tkfont
 import csv
+import decimal
 import math
 import os
 import queue
@@ -271,7 +272,8 @@ def sg_highz_factor(load):
         ohms = sg_load_ohms(load)
     except (TypeError, ValueError):
         return None
-    return 1.0 if ohms is None else (ohms + SG_SOURCE_OHMS) / ohms
+    factor = 1.0 if ohms is None else (ohms + SG_SOURCE_OHMS) / ohms
+    return factor if math.isfinite(factor) else None
 
 
 def sg_levels_text(levels):
@@ -356,26 +358,40 @@ def sg_change_bound(now, new):
     try:
         offs = [abs(float(now.get('offset'))), abs(float(new.get('offset')))]
         halves = [0.0]
-        if now.get('amp') is not None or now['wave'] != 'DC':
+        if now['wave'] != 'DC':
             halves.append(abs(float(now.get('amp'))) / 2.0)
         elif new['wave'] != 'DC':
-            return None            # DC holding an amplitude we did not read
+            if now.get('amp') is None:
+                return None        # DC holding an amplitude we did not read
+            halves.append(abs(float(now.get('amp'))) / 2.0)
         if new['wave'] != 'DC':
             halves.append(abs(float(new.get('amp'))) / 2.0)
     except (TypeError, ValueError):
         return None
     if not all(math.isfinite(v) for v in offs + halves):
         return None
-    return (max(offs) + max(halves)) * max(f_old, f_new)
+    bound = (max(offs) + max(halves)) * max(f_old, f_new)
+    return bound if math.isfinite(bound) else None
+
+
+def sg_dc_amp_runs(now, new):
+    """True when a change from DC to a waveform with an amplitude runs
+    the amplitude the DC channel still holds (WVTP lands before AMP)."""
+    return bool(now and now.get('wave') == 'DC' and new.get('wave')
+                and new['wave'] != 'DC')
 
 
 def volts_up(value):
     """An upper bound printed with 3 significant figures, rounded UP so
-    it never reads lower than the value."""
-    if value <= 0:
+    it never reads lower than the value: exact decimal arithmetic on the
+    float's own value, so 0.30000000000000004 prints 0.301."""
+    if not math.isfinite(value) or value <= 0:
         return f"{value:g}"
-    step = 10 ** (math.floor(math.log10(value)) - 2)
-    return f"{math.ceil(value / step - 1e-9) * step:.10g}"
+    exact = decimal.Decimal(value)       # the float's exact binary value
+    quantum = decimal.Decimal(1).scaleb(exact.adjusted() - 2)
+    up = exact.quantize(quantum, rounding=decimal.ROUND_CEILING)
+    return f"{float(up):.10g}" if float(up) >= value else \
+        f"{float(up) + float(quantum):.10g}"
 
 
 def sg_live_load_text(ch, source, now, new, read_error=None,
@@ -405,8 +421,8 @@ def sg_live_load_text(ch, source, now, new, read_error=None,
                      f"not understood: into a High-Z input it may be more)")
         steady = None
     elif factor == 1.0:
-        peak_text = (f"{peak:g} V ({peak:g} kV at the DEA if CH{ch} feeds "
-                     f"the Trek)")
+        peak_text = (f"{volts_up(peak)} V ({volts_up(peak)} kV at the DEA if "
+                     f"CH{ch} feeds the Trek)")
         steady = peak
     else:
         # The Load tooltip's 'about 2x the 50 Ohm value into open circuit'
@@ -428,17 +444,26 @@ def sg_live_load_text(ch, source, now, new, read_error=None,
     # the output can pass levels neither setting has, and a failed write
     # can leave it there.
     bound = sg_change_bound(now, new)
+    dc_amp = sg_dc_amp_runs(now, new)
     if bound is None:
-        lines.append("  While it is written:  cannot be bounded (the current "
-                     "levels or Load were not read, or a level, Load or "
-                     "waveform cannot be used); answer No unless you know "
-                     "them.")
+        why = ("the generator did not report the amplitude it holds in DC, "
+               "which runs when the waveform changes"
+               if dc_amp and now.get('amp') is None and now.get('offset')
+               is not None else
+               "the current levels or Load were not read, or a level, Load "
+               "or waveform cannot be used")
+        lines.append(f"  While it is written:  cannot be bounded ({why}); "
+                     f"answer No unless you know them.")
     elif steady is None or bound > steady:
+        held = (f" From DC the waveform changes first, so the "
+                f"{_volts_text(now.get('amp'))} Vpp the generator holds runs "
+                f"around the old offset until the new amplitude lands."
+                if dc_amp else "")
         lines.append(f"  While it is written:  up to {volts_up(bound)} V at a "
                      f"High-Z input ({volts_up(bound)} kV at the DEA if CH{ch} "
                      f"feeds the Trek): levels land before the Load, and over "
                      f"USB amplitude and offset can land in separate "
-                     f"commands. If a write fails, it can stay there.")
+                     f"commands.{held} If a write fails, it can stay there.")
     if now and now.get('load') is not None and new.get('load') is not None \
             and sg_highz_factor(now['load']) != factor:
         lines.append(f"  Load changes from {sg_load_text(now['load'])} to "

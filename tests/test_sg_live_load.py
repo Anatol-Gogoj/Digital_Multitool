@@ -872,6 +872,37 @@ def test_bounds_are_printed_rounded_up():
         assert float(gui.volts_up(v)) >= v, v
 
 
+def test_dc_to_dc_ignores_the_stored_amplitude_and_dc_to_sine_says_why():
+    held = {'wave': 'DC', 'offset': 3.0, 'amp': 18.0, 'load': 'HZ'}
+    same = {'wave': 'DC', 'offset': 3.0, 'amp': 1.0, 'load': 'HZ'}
+    assert gui.sg_change_bound(held, same) == 3.0       # no false alarm
+    assert 'While it is written' not in gui.sg_live_load_text(
+        1, 'preset', held, same)
+    text = gui.sg_live_load_text(
+        1, 'preset', held,
+        {'wave': 'SINE', 'amp': 1.0, 'offset': 3.0, 'load': 'HZ'})
+    assert 'the 18 Vpp the generator holds runs around the old offset' in         text, text
+    blind = gui.sg_live_load_text(
+        1, 'preset', {'wave': 'DC', 'offset': 3.0, 'load': 'HZ'},
+        {'wave': 'SINE', 'amp': 1.0, 'offset': 3.0, 'load': 'HZ'})
+    assert ('cannot be bounded (the generator did not report the '
+            'amplitude it holds in DC') in blind, blind
+
+
+def test_bounds_never_print_low_or_crash_on_odd_floats():
+    for v in (0.1 + 0.2, 12.300000000000002, 1.0000000000000002,
+              999.9999999999999, 1.7e308, 5e-324):
+        assert float(gui.volts_up(v)) >= v, v
+    assert gui.volts_up(0.1 + 0.2) == '0.301'
+    for v in (float('inf'), float('nan')):
+        gui.volts_up(v)                    # no exception
+    assert gui.sg_highz_factor('1e-320') is None
+    assert gui.sg_change_bound(
+        {'wave': 'DC', 'offset': 1e308, 'amp': 1e308, 'load': '50'},
+        {'wave': 'SINE', 'offset': 1e308, 'amp': 1e308,
+         'load': '50'}) is None
+
+
 def test_an_unknown_current_state_cannot_be_bounded():
     new = {'wave': 'DC', 'offset': 3.0, 'load': 'HZ'}
     for now in (None,

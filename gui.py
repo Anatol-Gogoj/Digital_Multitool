@@ -810,7 +810,9 @@ def cam_step_text(ch, key, values, outp, bswv, error=None):
                      f"earlier query came late). Treat it as ON."
                      + (" The read-back at the end of the sweep will likely "
                         "fail too and report NOT zeroed."
-                        if f"C{ch}:BSWV?" in str(error) else ""))
+                        if f"C{ch}:BSWV?" in str(error) else
+                        f" The read-back at the end of the sweep may report "
+                        f"NOT zeroed too if CH{ch} was ON."))
     elif outp is None:
         err = (f"{type(error).__name__}: {error}" if error is not None
                else "no reply")

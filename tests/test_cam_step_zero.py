@@ -556,6 +556,21 @@ def test_a_signal_gen_command_in_the_gap_keeps_its_panel():
         assert app.buttons == [], app.buttons
 
 
+def test_commands_before_the_sweep_do_not_hold_the_panel_off():
+    """The sweep snapshots the Signal Gen command count when it starts:
+    commands before it (the connect's own read, say) leave a confirmed OFF
+    drawn. Without the snapshot the real app would never draw it."""
+    mb = T._MB({CAM_Q: True})
+    with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
+        app = _App(tmp, sg=_SG(state=True))
+        app._sg_io_starts = 5
+        _start(app, levels='1')
+        _finish(app)
+        assert app._cam_seq_sg_starts == 5
+        assert app.buttons == [(1, False)], app.buttons
+        assert app.sg_channel_widgets[1]['output'].get() is False
+
+
 def test_signal_gen_commands_are_counted_for_the_panel():
     """_run_bg counts every 'sg-io' start, which the stepped capture
     compares against its start's snapshot."""
@@ -969,8 +984,9 @@ def test_a_bswv_reply_that_is_not_its_own_makes_the_state_unknown():
         assert "C1:OUTP" not in msg, msg       # no ON/OFF quoted beside it
         assert "Treat it as ON" in msg, msg
         assert "report NOT zeroed" in msg, msg
-    # an OUTP? that answers for another query: the same, minus the
-    # end-of-sweep warning (the zero's double read covers that case)
+    # an OUTP? that answers for another query: the same. Its own reply
+    # stays queued for the zero's first read-back, so the end may report
+    # NOT zeroed if the channel was ON then (a false alarm, safe side)
     mb = T._MB({CAM_Q: False})
     with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
         sg = _SG(state=False)
@@ -981,7 +997,7 @@ def test_a_bswv_reply_that_is_not_its_own_makes_the_state_unknown():
         msg = mb.message(CAM_Q)
         assert "replies are out of step" in msg, msg
         assert "OUTP ON" not in msg and "Treat it as ON" in msg, msg
-        assert "report NOT zeroed" not in msg, msg
+        assert "may report NOT zeroed too if CH1 was ON" in msg, msg
 
 
 def test_a_signal_gen_command_in_flight_holds_the_sweep_off():

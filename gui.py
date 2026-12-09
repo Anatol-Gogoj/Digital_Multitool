@@ -8533,9 +8533,12 @@ class InstrumentControlGUI:
         for key, bk in SG_BSWV_KEYS.items():
             applied[key].config(text=str(bswv[bk]) if bk in bswv else '--')
         applied['arb'].config(text=data['arb'] or '--')
-        applied['load'].config(text=SG_LOAD_HIGHZ if outp['load'] == 'HZ'
-                               else outp['load'])
-        applied['polarity'].config(text=outp['polarity'])
+        # A load or polarity the reply did not carry is None (#522 review):
+        # show it as not read, never as a value
+        load = outp.get('load')
+        applied['load'].config(text=SG_LOAD_HIGHZ if load == 'HZ'
+                               else load if load else '--')
+        applied['polarity'].config(text=outp.get('polarity') or '--')
         widgets['output'].set(outp['state'])
         self._sg_set_output_button(ch, outp['state'])
         b = data['burst']
@@ -8562,9 +8565,15 @@ class InstrumentControlGUI:
         for key, bk in SG_BSWV_KEYS.items():
             if bk in bswv:
                 self._set_entry(widgets[key], bswv[bk])
-        widgets['load'].set(SG_LOAD_HIGHZ if outp['load'] == 'HZ'
-                            else outp['load'])
-        if outp['polarity'] in widgets['polarity']['values']:
+        # An unread load blanks the field rather than keeping the last
+        # value or guessing High-Z: Apply, a sweep and a preset save then
+        # refuse (_sg_load_to_wire) until a load is chosen (#522 review).
+        # An unread polarity (None) keeps the field as it was, as any
+        # value outside the list always has.
+        load = outp.get('load')
+        widgets['load'].set(SG_LOAD_HIGHZ if load == 'HZ'
+                            else load if load else '')
+        if outp.get('polarity') in widgets['polarity']['values']:
             widgets['polarity'].set(outp['polarity'])
         b = data['burst']
         if b is not None:

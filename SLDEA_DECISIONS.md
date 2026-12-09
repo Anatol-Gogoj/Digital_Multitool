@@ -9757,6 +9757,16 @@ nothing to the SG)".
   `OFF`, naming the word (owner-relayed review of #522). The driver's
   `state` is unchanged, so the #65 sweep and every other caller parse as
   before.
+- In the same driver change (asked for at #524's review), a reply that
+  does not carry a LOAD or a PLRT, or carries something else, gives
+  `load` / `polarity` None instead of a guessed `HZ` / `NOR`. A guessed
+  High-Z understates what a High-Z input such as the Trek sees by up to
+  2x when the channel is set for 50 ohm. On the Signal Gen tab an unread
+  load shows `--` and blanks the Load field, so Apply, a sweep and a
+  preset save refuse until a load is chosen; an unread polarity shows
+  `--` and leaves the Polarity field as it was. The 4055B's documented
+  reply carries both (`C1:OUTP ON,LOAD,HZ,PLRT,NOR`); a code comment says
+  some firmware sends the state alone, which nobody has dated or checked.
 - `_sldea_start_conflicts` makes the check for a DRY run with the SG
   connected, so both gate calls do: the one at the top, before any
   question, and the commit re-check, which asks nothing. A channel

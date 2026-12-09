@@ -182,12 +182,13 @@ def test_fmt_param():
 
 
 def test_output_dict_minimal():
-    # Some firmware returns just the state.
+    # Some firmware returns just the state. Load and polarity are then
+    # None, not a guessed HZ / NOR (#522 review).
     sg = FakeSG(outp='C1:OUTP OFF')
     d = sg.get_output_dict(1)
     assert d['state'] is False
-    assert d['load'] == 'HZ'        # default
-    assert d['polarity'] == 'NOR'   # default
+    assert d['load'] is None
+    assert d['polarity'] is None
     assert d['token'] == 'OFF'
 
 
@@ -204,6 +205,30 @@ def test_output_dict_token_is_the_state_word_as_sent():
                               ('C1:OUTP OF,LOAD,HZ', 'OF', False)):
         d = FakeSG(outp=raw).get_output_dict(1, check_echo=True)
         assert (d['token'], d['state']) == (token, state), (raw, d)
+
+
+def test_output_dict_load_and_polarity_are_none_unless_read():
+    """A missing or malformed LOAD or PLRT is None, never a default: a
+    guessed HZ would understate the level a High-Z input sees by up to 2x
+    (#522 review, at #524's request)."""
+    for raw, load, pol in (
+            ('C1:OUTP ON,LOAD,HZ,PLRT,NOR', 'HZ', 'NOR'),
+            ('C1:OUTP ON,LOAD,hz,PLRT,invt', 'HZ', 'INVT'),
+            ('C1:OUTP ON,LOAD,50,PLRT,INVT', '50', 'INVT'),
+            ('C1:OUTP ON,LOAD,600.5,PLRT,NOR', '600.5', 'NOR'),
+            ('C1:OUTP ON', None, None),
+            ('C1:OUTP ON,LOAD', None, None),
+            ('C1:OUTP ON,LOAD,,PLRT,NOR', None, None),
+            ('C1:OUTP ON,PLRT,NOR', None, 'NOR'),
+            ('C1:OUTP ON,LOAD,HZ', 'HZ', None),
+            ('C1:OUTP ON,LOAD,0,PLRT,NOR', None, 'NOR'),
+            ('C1:OUTP ON,LOAD,-50,PLRT,NOR', None, 'NOR'),
+            ('C1:OUTP ON,LOAD,nan,PLRT,NOR', None, 'NOR'),
+            ('C1:OUTP ON,LOAD,inf,PLRT,NOR', None, 'NOR'),
+            ('C1:OUTP ON,LOAD,50OHM,PLRT,NORMAL', None, None),
+            ('C1:OUTP ON,LOAD,HIGHZ,PLRT,X', None, None)):
+        d = FakeSG(outp=raw).get_output_dict(1, check_echo=True)
+        assert (d['load'], d['polarity']) == (load, pol), (raw, d)
 
 
 def test_samples_to_int16():

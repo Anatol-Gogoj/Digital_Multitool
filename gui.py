@@ -799,7 +799,17 @@ def cam_step_text(ch, key, values, outp, bswv, error=None):
         head += (f" The peak at the DEA is unknown: {why}. Check the "
                  f"generator's front panel.")
     parts = [head]
-    if outp is None:
+    if outp is None and isinstance(error, ValueError) and \
+            f"C{ch}:BSWV?" in str(error):
+        # cam_step_read: BSWV? got another query's reply, so the OUTP?
+        # before it was one reply behind; quoting that reply would show an
+        # ON or OFF in the sentence that says the state is unknown
+        parts.append(f"CH{ch} output state could not be read now: the "
+                     f"generator's replies are out of step (a reply to an "
+                     f"earlier query came late). Treat it as ON. The "
+                     f"read-back at the end of the sweep will likely fail "
+                     f"too and report NOT zeroed.")
+    elif outp is None:
         err = (f"{type(error).__name__}: {error}" if error is not None
                else "no reply")
         if len(err) > 120:
@@ -878,10 +888,13 @@ def cam_step_panel(app, ch, off):
     if off is None:
         return
     # A Signal Gen tab command still in flight (an Output ON queued behind
-    # the zero's lock hold) lands after the zero and sets the panel itself
-    # when it finishes; this one would overwrite it with the older state
-    # (adversarial pass on 810826c)
-    if 'sg-io' in (getattr(app, '_bg_busy', None) or ()):
+    # the zero's lock hold) can land after the zero and set the panel when
+    # it finishes; a confirmed OFF would overwrite that with the older
+    # state (adversarial pass on 810826c). A zero NOT confirmed always
+    # shows ON: the command in flight may be a Fire, the other channel's,
+    # or fail, and none of those set this channel's panel (adversarial
+    # pass on 0922994). ON is the safe direction.
+    if off and 'sg-io' in (getattr(app, '_bg_busy', None) or ()):
         return
     widgets = (getattr(app, 'sg_channel_widgets', None) or {}).get(ch)
     if widgets is None:
@@ -12454,6 +12467,7 @@ class InstrumentControlGUI:
             else:
                 errors = []
                 staged = None
+                amp_sent = False
                 try:
                     lock = _io_lock(sg)
                     lock.acquire()
@@ -12499,24 +12513,9 @@ class InstrumentControlGUI:
                                                   "the sweep could not be "
                                                   "read", True)
                         else:
-                            # believed only when read back, as OFF is: a
-                            # swallowed write would leave the last level
-                            # staged under a status that says otherwise
                             try:
                                 sg.set_basic_wave(ch, AMP=float(pre_amp))
-                                # BSWV? right after a write is slow
-                                # (README): settle, as the #65 sweep does
-                                time.sleep(0.2)
-                                got = _cam_step_num(sg.get_basic_wave_dict(
-                                    ch, check_echo=True), 'AMP')
-                                if got is None or not math.isclose(
-                                        got, pre_amp, rel_tol=1e-3,
-                                        abs_tol=1e-3):
-                                    staged = (last_level, (
-                                        f"{pre_amp:g} Vpp was sent back but "
-                                        f"the generator reads "
-                                        + (f"{got:g} Vpp" if got is not None
-                                           else "no amplitude")), False)
+                                amp_sent = True
                             except Exception as e:
                                 staged = (last_level, f"setting {pre_amp:g} "
                                                       f"Vpp back failed: {e}",
@@ -12524,6 +12523,32 @@ class InstrumentControlGUI:
                 finally:
                     if lock is not None:
                         lock.release()
+                if amp_sent:
+                    # Believed only when read back, as OFF is: a swallowed
+                    # write would leave the last level staged under a
+                    # status that says otherwise. BSWV? right after a write
+                    # is slow (README): settle outside the lock, then read
+                    # under it, as the #65 sweep does, so a LIVE run on the
+                    # other channel and the window close do not wait the
+                    # settle out (adversarial pass on 0922994). The output
+                    # is already read back OFF; a Signal Gen Apply landing
+                    # in the gap only reads as "may still be staged".
+                    time.sleep(0.2)
+                    try:
+                        with _io_lock(sg):
+                            got = _cam_step_num(sg.get_basic_wave_dict(
+                                ch, check_echo=True), 'AMP')
+                        if got is None or not math.isclose(
+                                got, pre_amp, rel_tol=1e-3, abs_tol=1e-3):
+                            staged = (last_level, (
+                                f"{pre_amp:g} Vpp was sent back but the "
+                                f"generator reads "
+                                + (f"{got:g} Vpp" if got is not None
+                                   else "no amplitude")), False)
+                    except Exception as e:
+                        staged = (last_level, f"{pre_amp:g} Vpp was sent "
+                                              f"back but not read back: {e}",
+                                  False)
                 note, ok = cam_step_zero_note(ch, key, errors, amp=pre_amp,
                                               staged=staged)
         if failed is not None:

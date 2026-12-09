@@ -493,6 +493,37 @@ def test_an_amplitude_sweep_ends_output_off_then_its_amplitude_back():
         assert not getattr(app, '_cam_seq_ofst_chs', None)
 
 
+def test_the_amplitude_settle_is_outside_the_lock():
+    """The 0.2 s settle before the amplitude's read-back is slept with the
+    SG's I/O lock released, as the #65 sweep does: a LIVE run on the other
+    channel and the window close do not wait it out. The write itself is
+    under the zero's hold."""
+    import types
+    real = gui.time
+    seen = []
+    mb = T._MB({CAM_Q: True})
+    with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
+        sg = _SG(state=True, bswv={'WVTP': 'SINE', 'OFST': 0.0, 'AMP': 0.5})
+        app = _App(tmp, sg=sg)
+
+        def sleep(s):
+            if s == 0.2:
+                seen.append(gui._io_lock(sg)._is_owned())
+            real.sleep(s)
+        gui.time = types.SimpleNamespace(sleep=sleep,
+                                         monotonic=real.monotonic)
+        try:
+            _start(app, levels='1', param='Amplitude (Vpp)')
+            _finish(app)
+        finally:
+            gui.time = real
+        assert seen == [False], seen
+        assert sg.writes[-1][0:3] == ('set_basic_wave', 1, ({'AMP': 0.5},))
+        assert sg.writes[-1][3] is True, sg.writes      # under the hold
+        assert "amplitude set back to 0.5 Vpp (read back)" in \
+            app.cam_seq_status.text
+
+
 def test_an_amplitude_not_set_back_says_it_is_still_staged():
     """Its pre-sweep amplitude unread, or the write back failing: the
     output still reads OFF, so no alarm box, but the status line says the
@@ -505,20 +536,28 @@ def test_an_amplitude_not_set_back_says_it_is_still_staged():
              "3 Vpp, may still be staged (setting 0.5 Vpp back failed"),
             ('write swallowed', dict(amp), None, True,
              "3 Vpp, may still be staged (0.5 Vpp was sent back but the "
-             "generator reads 3 Vpp)")):
+             "generator reads 3 Vpp)"),
+            ('read-back fails', dict(amp), None, 'raise',
+             "3 Vpp, may still be staged (0.5 Vpp was sent back but not "
+             "read back: VI_ERROR_TMO")):
         mb = T._MB({CAM_Q: True})
         with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
             sg = _SG(state=True, bswv=bswv)
             if fail_after is not None:
                 sg.fail, sg.fail_after = {'set_basic_wave'}, fail_after
-            sg.on_write = (lambda call, ch, args, sg=sg, swallow=swallow:
-                           setattr(sg, 'swallow_amp', swallow)
-                           if call == 'set_output' else None)
+            def on_write(call, ch, args, sg=sg, swallow=swallow):
+                if call != 'set_output':
+                    return
+                if swallow == 'raise':
+                    sg.bswv = IOError('VI_ERROR_TMO')
+                else:
+                    sg.swallow_amp = swallow
+            sg.on_write = on_write
             app = _App(tmp, sg=sg)
             _start(app, levels='1 3', param='Amplitude (Vpp)')
             _finish(app)
             sent = ['set_basic_wave', 'set_basic_wave', 'set_output']
-            if swallow:
+            if swallow:                 # the write went out either way
                 sent.append('set_basic_wave')
             assert [c[0] for c in _calls(sg)] == sent, (name, sg.writes)
             text = app.cam_seq_status.text
@@ -789,6 +828,20 @@ def test_the_panel_waits_for_a_signal_gen_command_and_never_blocks_the_alarm():
         _finish(app)
         assert app.buttons == [], app.buttons
         assert "set to 0 V, output OFF" in app.cam_seq_status.text
+    # ...but a zero NOT confirmed shows ON whatever is in flight: a Fire,
+    # the other channel's command or a failing one never sets this panel
+    mb = T._MB({CAM_Q: True})
+    with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
+        sg = _SG(state=True)
+        app = _App(tmp, sg=sg)
+        app.sg_channel_widgets[1]['output'].set(False)
+        sg.fail = {'set_output'}
+        _start(app, levels='1')
+        app.cam_seq_thread.join(10)
+        app._bg_busy.add('sg-io')
+        _finish(app)
+        assert app.buttons == [(1, True)], app.buttons
+        assert app.sg_channel_widgets[1]['output'].get() is True
     # a panel that raises still lets the NOT ZEROED alarm show
     mb = T._MB({CAM_Q: True})
     with _tempfile.TemporaryDirectory() as tmp, T._patched(mb):
@@ -861,8 +914,10 @@ def test_a_bswv_reply_that_is_not_its_own_makes_the_state_unknown():
         _start(app, levels='0 4')
         msg = mb.message(CAM_Q)
         assert "(read now)" not in msg, msg
-        assert "could not be read now (ValueError" in msg, msg
+        assert "replies are out of step" in msg, msg
+        assert "C1:OUTP" not in msg, msg       # no ON/OFF quoted beside it
         assert "Treat it as ON" in msg, msg
+        assert "report NOT zeroed" in msg, msg
 
 
 def test_a_signal_gen_command_in_flight_holds_the_sweep_off():

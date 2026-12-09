@@ -147,8 +147,9 @@ class _FakeSG:
 
     def get_output_dict(self, channel, check_echo=False):
         self.reads.append(('OUTP?', channel))
-        return {'state': bool(self.outp_on.get(channel)), 'load': 'HZ',
-                'polarity': 'NOR'}
+        on = bool(self.outp_on.get(channel))
+        return {'state': on, 'load': 'HZ', 'polarity': 'NOR',
+                'token': 'ON' if on else 'OFF'}
 
     def get_basic_wave_dict(self, channel, check_echo=False):
         self.reads.append(('BSWV?', channel))

@@ -9749,6 +9749,14 @@ nothing to the SG)".
   channel switched on at the front panel is OFF, so it would offer ON. A
   read that fails refuses the run too, because an output that cannot be
   read is not known to be OFF.
+- The check clears only on a state word of exactly `OFF`. The driver's
+  `get_output_dict` reads any word but `ON` as OFF in its `state`, so a
+  reply that passes the echo check with no state word (a bare `C1:OUTP`)
+  would have been logged as checked OFF. The driver now also returns the
+  word itself (`token`), and the gate refuses on anything but `ON` or
+  `OFF`, naming the word (owner-relayed review of #522). The driver's
+  `state` is unchanged, so the #65 sweep and every other caller parse as
+  before.
 - `_sldea_start_conflicts` makes the check for a DRY run with the SG
   connected, so both gate calls do: the one at the top, before any
   question, and the commit re-check, which asks nothing. A channel
@@ -9793,10 +9801,9 @@ on Tk.
 
 - Only the run's own channel is read, as the issue asks. A run whose SG
   CH box names CH2 while the Trek is wired to CH1 is not caught.
-- `get_output_dict` reads any echo-correct reply whose first word is not
-  `ON` as OFF. A reply that passes the echo check but carries no state
-  word is not a failure seen on this box, and catching it would mean
-  parsing the raw reply in the gate.
+- The #65 sweep's OFF read-back still uses the driver's `state`, so a
+  reply there with no state word reads as OFF. That is the sweep's code,
+  outside #522.
 
 **Not covered.**
 

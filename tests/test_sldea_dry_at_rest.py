@@ -45,6 +45,8 @@ from test_sldea_interlock import (  # noqa: E402
 
 G = gui.InstrumentControlGUI
 LABEL = "DRY RUN (sends nothing to the SG)"
+_OFF = {'state': False, 'load': 'HZ', 'polarity': 'NOR', 'token': 'OFF'}
+_ON = {'state': True, 'load': 'HZ', 'polarity': 'NOR', 'token': 'ON'}
 
 
 class _ReadSG:
@@ -54,7 +56,7 @@ class _ReadSG:
     lock while it answered."""
 
     def __init__(self, outp=None, bswv=None):
-        self.outp = {'state': False} if outp is None else outp
+        self.outp = dict(_OFF) if outp is None else outp
         self.bswv = {'WVTP': 'DC', 'OFST': 0.5} if bswv is None else bswv
         self.calls = []
         self.lock_free = []
@@ -104,7 +106,7 @@ def test_an_off_channel_is_clear_and_reads_only_its_output():
 
 
 def test_an_on_channel_is_refused_with_its_wave_and_offset():
-    sg = _ReadSG(outp={'state': True}, bswv={'WVTP': 'DC', 'OFST': 0.5})
+    sg = _ReadSG(outp=_ON, bswv={'WVTP': 'DC', 'OFST': 0.5})
     short, full = gui.sldea_dry_sg_refusal(sg, 2)
     assert 'SG CH2' in short and 'ON' in short, short
     assert full.startswith("SG CH2 output is ON (DC, offset 0.5 V)."), full
@@ -119,13 +121,13 @@ def test_an_on_channel_is_refused_with_its_wave_and_offset():
 def test_the_drain_and_both_reads_hold_the_sgs_io_lock():
     """No other thread's query can land between the drain, OUTP? and
     BSWV? (or take a reply meant for them)."""
-    sg = _ReadSG(outp={'state': True})
+    sg = _ReadSG(outp=_ON)
     gui.sldea_dry_sg_refusal(sg, 1)
     assert sg.lock_free == [False, False, False], sg.lock_free
 
 
 def test_an_on_channel_whose_wave_cannot_be_read_is_still_refused():
-    sg = _ReadSG(outp={'state': True}, bswv=TimeoutError('VI_ERROR_TMO'))
+    sg = _ReadSG(outp=_ON, bswv=TimeoutError('VI_ERROR_TMO'))
     short, full = gui.sldea_dry_sg_refusal(sg, 1)
     assert 'ON' in short, short
     assert "SG CH1 output is ON (waveform and offset not read)" in full, full
@@ -245,6 +247,56 @@ def test_a_reply_for_another_query_refuses_rather_than_reads_off():
     short, full = gui.sldea_dry_sg_refusal(sg, 1)
     assert 'could not be read' in short, short
     assert 'not its own' in full, full
+
+
+def test_a_reply_with_no_state_word_refuses_rather_than_reads_off():
+    """Review of #522: the driver's 'state' reads any word but ON as OFF,
+    so a headed reply with no state word ('C1:OUTP', which passes the echo
+    check) read as checked OFF. The gate clears only on exactly OFF."""
+    class _BareInst(_QueueInst):
+        def query(self, cmd):
+            self.queries.append(cmd)
+            return 'C1:OUTP'
+    sg = instruments.BK4055B.__new__(instruments.BK4055B)
+    sg.inst = _BareInst(_Box())
+    short, full = gui.sldea_dry_sg_refusal(sg, 1)
+    assert 'could not be read' in short, short
+    assert "state word was 'C1:OUTP', not ON or OFF" in full, full
+    assert 'not known to be OFF' in full, full
+    assert sg.inst.queries == ['C1:OUTP?'], sg.inst.queries
+
+
+def test_only_exactly_off_clears_the_check():
+    for outp in ({'state': False, 'token': 'LOAD'},
+                 {'state': False, 'token': ''},
+                 {'state': False, 'token': 'OF'},
+                 {'state': False, 'token': None},
+                 {'state': False},                    # no token at all
+                 {'state': True, 'token': 'OFF'}):    # contradictory
+        sg = _ReadSG(outp=outp)
+        got = gui.sldea_dry_sg_refusal(sg, 1)
+        assert got is not None, outp
+        short, full = got
+        assert 'could not be read' in short or 'ON' in short, (outp, short)
+        assert [c for c in sg.calls if c[0] == 'BSWV?'] == [], (outp, sg.calls)
+    sg = _ReadSG(outp={'state': False, 'token': 'LOAD,' + 'X' * 200})
+    _short, full = gui.sldea_dry_sg_refusal(sg, 1)
+    assert 'X' * 60 not in full and '...' in full, full
+    assert gui.sldea_dry_sg_refusal(_ReadSG(outp=dict(_OFF)), 1) is None
+
+
+def test_a_dry_start_on_a_reply_with_no_state_word_is_refused():
+    mb = _MB()
+    with _tempfile.TemporaryDirectory() as tmp, _patched(mb):
+        app = _App(tmp, dry=True, sgch=1)
+        app.sg.get_output_dict = lambda ch, check_echo=False: {
+            'state': False, 'load': 'HZ', 'polarity': 'NOR', 'token': ''}
+        app.sldea_run()
+        _assert_refused(app, mb)
+        msg = mb.message(BUSY)
+        assert "not ON or OFF" in msg, msg
+        assert not any('checked: output OFF' in l for l in app.lines),             app.lines
+        assert app.sg.writes == [], app.sg.writes
 
 
 # --------------------------------------------------------------------------

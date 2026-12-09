@@ -356,7 +356,10 @@ def sldea_dry_sg_refusal(sg, ch):
     and the drain first discards a late reply to an identical OUTP? (from
     Continuous Logging, a Read Instrument, or this gate's own earlier call)
     that the echo check cannot tell apart. A read that fails refuses the
-    run too: an output that cannot be read is not known to be OFF.
+    run too: an output that cannot be read is not known to be OFF. So does
+    a reply whose state word is not exactly ON or OFF (the driver's
+    'token'): the driver's own 'state' reads any word but ON as OFF, and an
+    echo-correct reply with no state word would pass as checked OFF.
 
     Called on the Tk thread from the start gate. Against a dead link it
     holds the window for the wait for the lock (another thread's query on
@@ -368,7 +371,7 @@ def sldea_dry_sg_refusal(sg, ch):
             sg._drain()
             outp = sg.get_output_dict(ch, check_echo=True)
             bswv = None
-            if outp.get('state'):
+            if outp.get('token') == 'ON':
                 try:
                     bswv = sg.get_basic_wave_dict(ch, check_echo=True)
                 except Exception:
@@ -385,8 +388,21 @@ def sldea_dry_sg_refusal(sg, ch):
             f"read failed ({err}), so the output is not known to be OFF. "
             f"Check the generator (Signal Gen tab → Read Instrument), then "
             f"press ▶ Run again.")
-    if not outp.get('state'):
+    token = outp.get('token')
+    if token == 'OFF' and not outp.get('state'):
         return None
+    if token != 'ON':
+        shown = repr(token)
+        if len(shown) > 40:
+            shown = shown[:37] + '...'
+        return (
+            f"SG CH{ch} could not be read for the DRY run's output check",
+            f"A DRY run reads SG CH{ch} before it starts, to make sure the "
+            f"channel's output is OFF: the run sends nothing to the "
+            f"generator, but a channel left ON still drives the Trek. The "
+            f"reply's state word was {shown}, not ON or OFF, so the output "
+            f"is not known to be OFF. Check the generator (Signal Gen tab → "
+            f"Read Instrument), then press ▶ Run again.")
     if bswv is None:
         what = "waveform and offset not read"
     else:

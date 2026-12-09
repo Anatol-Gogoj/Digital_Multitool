@@ -243,7 +243,7 @@ class _FakeSG:
         pass
 
     def get_output_dict(self, channel, check_echo=False):
-        return {'state': False}
+        return {'state': False, 'token': 'OFF'}
 
 
 class _MB:

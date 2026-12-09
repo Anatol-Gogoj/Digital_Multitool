@@ -192,8 +192,9 @@ class _DriverSG:
     def get_output_dict(self, channel, check_echo=False):
         with _io_lock(self):
             self.reads.append(('OUTP?', channel, threading.get_ident()))
-            return {'state': self.out[channel], 'load': 'HZ',
-                    'polarity': 'NOR'}
+            on = bool(self.out[channel])
+            return {'state': on, 'load': 'HZ', 'polarity': 'NOR',
+                    'token': 'ON' if on else 'OFF'}
 
     def landed_from(self, ident):
         """What landed from one thread, in order."""

@@ -850,7 +850,8 @@ def test_during_an_sldea_run_both_pickers_refuse_with_a_note():
             # at-rest read (#522) finds its output OFF
             app.sg = types.SimpleNamespace(
                 _drain=lambda: None,
-                get_output_dict=lambda ch, check_echo=False: {'state': False})
+                get_output_dict=lambda ch, check_echo=False: {'state': False,
+                                                              'token': 'OFF'})
             app.scope = None
             app._sldea_skip_preflight = True
             app._sldea_live_view = None     # no live-view window in a test

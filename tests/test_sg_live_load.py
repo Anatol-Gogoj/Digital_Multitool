@@ -936,7 +936,7 @@ def test_bounds_never_print_low_or_crash_on_odd_floats():
 def test_a_state_word_that_is_neither_on_nor_off_asks():
     """#538's driver reads any state word but ON as state False and hands
     the word over as 'token': a load must take that as unread."""
-    for token in ('', 'C1:OUTP', 'ONX'):
+    for token in ('', 'C1:OUTP', 'ONX', 'ON ', 'OFF\r', ' OFF', 'LOAD'):
         with _patched(S._MB({LIVE_Q: False})) as mb:
             app = _App()
             app.sg = _TokenSG(token=token)
@@ -952,6 +952,32 @@ def test_a_state_word_that_is_neither_on_nor_off_asks():
         app.preset = DC_HALF
         _go(app, app.sg_load_preset)
         assert mb.calls == [] and app.sent(1), (mb.calls, app.sg.writes)
+
+
+def test_unread_polarity_and_a_blank_new_load_are_said_plainly():
+    now = {'wave': 'DC', 'offset': 0.0, 'load': 'HZ', 'polarity': None}
+    new = {'wave': 'DC', 'offset': 0.5, 'load': '', 'polarity': 'INVT'}
+    text = gui.sg_live_load_text(1, 'preset', now, new)
+    assert 'Now:  DC, offset 0 V; load High-Z, polarity not read' in text, \
+        text
+    assert 'New:  DC, offset 0.5 V; load not set, polarity INVT' in text, \
+        text
+    assert 'current polarity was not read: setting INVT may flip' in text, \
+        text
+    assert 'Load not set: Apply refuses a blank Load' in text, text
+    assert 'Load changes' not in text, text          # no change to ''
+    assert gui.sg_levels_text({'wave': 'DC', 'offset': 1, 'load': ' '}) == \
+        'DC, offset 1 V; load not read'
+
+
+def test_a_long_junk_state_word_is_cut_in_the_question():
+    with _patched(S._MB({LIVE_Q: False})) as mb:
+        app = _App()
+        app.sg = _TokenSG(token='X' * 500)
+        app.preset = DC_HALF
+        _go(app, app.sg_load_preset)
+        text = _questions(mb, LIVE_Q)[0][2]
+        assert "'" + 'X' * 40 + "'" in text and 'X' * 41 not in text, text
 
 
 def test_an_unread_load_is_never_shown_or_bounded_as_high_z():

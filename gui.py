@@ -276,10 +276,18 @@ def sg_highz_factor(load):
     return factor if math.isfinite(factor) else None
 
 
-def sg_levels_text(levels):
+def sg_load_blank(load):
+    """True for a Load that is missing or blank (an unread reply, or a
+    panel field a read left blank)."""
+    return load is None or not str(load).strip()
+
+
+def sg_levels_text(levels, unset="not read"):
     """{'wave', 'amp', 'offset', 'stdev', 'mean', 'load', 'polarity'} ->
     'SINE, 2 Vpp, offset 0 V; load High-Z, polarity NOR' (only the levels
-    that waveform uses; load and polarity when known)."""
+    that waveform uses). A load or polarity the dict carries as missing
+    or blank prints as `unset` ('not read' for the generator's read, 'not
+    set' for what will be sent), never as a guessed value."""
     wave = levels.get('wave')
     if wave is None:
         text = "levels not read"
@@ -292,12 +300,12 @@ def sg_levels_text(levels):
         text = (f"{wave}, {_volts_text(levels.get('amp'))} Vpp, "
                 f"offset {_volts_text(levels.get('offset'))} V")
     extra = []
-    if levels.get('load') not in (None, ''):
-        extra.append(f"load {sg_load_text(levels['load'])}")
-    elif 'load' in levels:
-        extra.append("load not read")     # never shown as a guessed value
-    if levels.get('polarity'):
-        extra.append(f"polarity {levels['polarity']}")
+    if 'load' in levels:
+        extra.append(f"load {unset}" if sg_load_blank(levels['load'])
+                     else f"load {sg_load_text(levels['load'])}")
+    if 'polarity' in levels:
+        extra.append(f"polarity {levels['polarity']}"
+                     if levels['polarity'] else f"polarity {unset}")
     return f"{text}; {', '.join(extra)}" if extra else text
 
 
@@ -419,6 +427,10 @@ def sg_live_load_text(ch, source, now, new, read_error=None,
         peak_text = ("not bounded (noise)" if new.get('wave') == 'NOISE'
                      else "unknown")
         steady = None
+    elif factor is None and sg_load_blank(new.get('load')):
+        peak_text = (f"{peak:g} V as set (Load not set: Apply refuses a "
+                     f"blank Load; into a High-Z input it may be more)")
+        steady = None
     elif factor is None:
         peak_text = (f"{peak:g} V as set (load {sg_load_text(new['load'])} "
                      f"not understood: into a High-Z input it may be more)")
@@ -439,7 +451,7 @@ def sg_live_load_text(ch, source, now, new, read_error=None,
              f"Loading this {source} changes CH{ch} at once; the output "
              f"stays as it is.", "",
              f"  Now:  {sg_levels_text(now) if now else 'not read'}",
-             f"  New:  {sg_levels_text(new)}",
+             f"  New:  {sg_levels_text(new, unset='not set')}",
              f"  New peak:  {peak_text}"]
     # The change is not written at once: apply_sg_channel sends the levels
     # before the Load, and over USB the driver splits a long BSWV into
@@ -472,7 +484,8 @@ def sg_live_load_text(ch, source, now, new, read_error=None,
                      f"feeds the Trek): levels land before the Load, and over "
                      f"USB amplitude and offset can land in separate "
                      f"commands.{held} If a write fails, it can stay there.")
-    if now and now.get('load') is not None and new.get('load') is not None \
+    if now and not sg_load_blank(now.get('load')) \
+            and not sg_load_blank(new.get('load')) \
             and sg_highz_factor(now['load']) != factor:
         lines.append(f"  Load changes from {sg_load_text(now['load'])} to "
                      f"{sg_load_text(new['load'])}: the same numbers give "
@@ -483,6 +496,10 @@ def sg_live_load_text(ch, source, now, new, read_error=None,
             and now['polarity'] != new['polarity']:
         lines.append(f"  Polarity changes from {now['polarity']} to "
                      f"{new['polarity']}: the output flips sign.")
+    elif now and 'polarity' in now and not now['polarity'] \
+            and new.get('polarity'):
+        lines.append(f"  The current polarity was not read: setting "
+                     f"{new['polarity']} may flip the output's sign.")
     if burst_was is not None and new.get('burst') is not None \
             and bool(burst_was) != bool(new['burst']):
         lines.append(f"  Burst changes from {'ON' if burst_was else 'OFF'} "
@@ -10022,8 +10039,8 @@ class InstrumentControlGUI:
                         if token is not None and \
                                 str(token).upper() not in ('ON', 'OFF'):
                             raise ValueError(
-                                f"C{ch}:OUTP? state {token!r} is neither "
-                                f"ON nor OFF")
+                                f"C{ch}:OUTP? state {str(token)[:40]!r} "
+                                f"is neither ON nor OFF")
                         on = bool(outp.get('state'))
                     except Exception as e:
                         return None, None, None, e

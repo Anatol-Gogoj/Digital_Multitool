@@ -360,12 +360,14 @@ def test_a_load_set_for_50_ohm_says_the_high_z_peak_and_the_change():
         text = _questions(mb, LIVE_Q)[0][2]
         assert 'New:  DC, offset 0.5 V; load 50 ohm, polarity INVT' in \
             text, text
-        assert ('New peak:  0.5 V as set, but with a Load set in ohms a '
-                'High-Z input such as the Trek may see up to about 1 V '
-                '(1 kV at the DEA if CH1 feeds it; not bench-verified)') \
-            in text, text
+        assert ('New peak:  0.5 V as set for 50 ohm; a High-Z input such as '
+                'the Trek sees about 1 V (1 kV at the DEA if CH1 feeds it; '
+                'Load tooltip, not bench-verified)') in text, text
+        # from SINE 2 Vpp at High-Z: (0.5 + 1) x 2 while it is written
+        assert 'While it is written:  up to about 3 V at a High-Z input ' \
+            '(3 kV at the DEA if CH1 feeds the Trek)' in text, text
         assert 'Load changes from High-Z to 50 ohm' in text, text
-        assert 'briefly run at the old setting' in text, text
+        assert 'run at the old setting until the Load lands' in text, text
         assert 'Polarity changes from NOR to INVT' in text, text
         assert 'Burst changes from OFF to ON' in text, text
 
@@ -782,22 +784,61 @@ def test_a_write_error_after_the_levels_says_partly_changed():
         assert [c[1] for c in mb.calls] == ['Configuration Error'] * 2, \
             mb.calls
         assert app.sent(1) and app.sent(2), app.sg.writes  # levels landed
-        partly = ("write failed, may be partly changed (see its message; "
+        partly = ("may be partly changed (see any error message; "
                   "Read Instrument shows what it holds)")
         assert app.status_bar.text == (
             f"Preset 'P': SG CH1 {partly}, SG CH2 {partly}"), \
             app.status_bar.text
 
 
-def test_a_load_change_from_50_ohm_quotes_the_worse_setting():
-    """50 ohm to High-Z: the new levels run for a moment at the old
-    50 ohm setting, so the quoted peak is the 2x one."""
+def test_a_load_change_from_50_ohm_quotes_the_old_setting_while_written():
+    """50 ohm to High-Z: the new levels run at the old 50 ohm setting
+    until the Load lands, so the while-written bound is the 2x one."""
     text = gui.sg_live_load_text(
         1, 'preset',
         {'wave': 'DC', 'offset': 0.0, 'load': '50', 'polarity': 'NOR'},
         {'wave': 'DC', 'offset': 0.5, 'load': 'HZ', 'polarity': 'NOR'})
-    assert 'may see up to about 1 V' in text, text
+    assert 'New peak:  0.5 V (0.5 kV' in text, text
+    assert 'While it is written:  up to about 1 V' in text, text
     assert 'Load changes from 50 ohm to High-Z' in text, text
+
+
+def test_a_usb_split_write_is_inside_the_while_written_bound():
+    """Over USB a long BSWV is split, and amplitude can land before
+    offset: from SINE 1 Vpp at -5 V to 7.5 Vpp at -1.25 V the output can
+    pass -5 - 3.75 = -8.75 V, above both settings' peaks."""
+    now = {'wave': 'SINE', 'amp': 1.0, 'offset': -5.0, 'load': 'HZ'}
+    new = {'wave': 'SINE', 'amp': 7.5, 'offset': -1.25, 'load': 'HZ'}
+    assert gui.sg_change_bound(now, new) == 8.75
+    text = gui.sg_live_load_text(1, 'preset', now, new)
+    assert 'New peak:  5 V (5 kV' in text, text
+    assert 'While it is written:  up to about 8.75 V' in text, text
+    # the other way round: the old, larger amplitude with the new offset
+    # (offset lands first when the split puts AMP in the second command)
+    down = gui.sg_live_load_text(
+        1, 'preset', {'wave': 'SINE', 'amp': 4.0, 'offset': 0.0,
+                      'load': 'HZ'},
+        {'wave': 'SINE', 'amp': 1.0, 'offset': 3.0, 'load': 'HZ'})
+    assert 'New peak:  3.5 V' in down, down
+    assert 'While it is written:  up to about 5 V' in down, down
+    # no transient above the steady peak: no line
+    same = dict(new, load='HZ')
+    assert 'While it is written' not in \
+        gui.sg_live_load_text(1, 'preset', same, new), same
+
+
+def test_an_unknown_current_state_cannot_be_bounded():
+    new = {'wave': 'DC', 'offset': 3.0, 'load': 'HZ'}
+    for now in (None,
+                {'wave': None, 'load': 'HZ', 'polarity': 'NOR'},
+                {'wave': 'DC', 'offset': 0.0, 'load': '50OHM'},
+                {'wave': 'NOISE', 'stdev': 0.2, 'mean': 0.0, 'load': 'HZ'}):
+        assert gui.sg_change_bound(now, new) is None, now
+        text = gui.sg_live_load_text(1, 'preset', now, new,
+                                     read_error='timeout' if now is None
+                                     else None)
+        assert 'While it is written:  cannot be bounded' in text, text
+        assert 'answer No unless you know them' in text, text
 
 
 def test_the_state_read_is_drained_and_held_under_the_io_lock():

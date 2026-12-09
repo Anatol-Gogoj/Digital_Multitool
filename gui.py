@@ -327,6 +327,33 @@ def sg_new_levels(state, panel):
     return out
 
 
+def sg_change_bound(now, new):
+    """A conservative bound on |V| at a High-Z input (the Trek) while a
+    live channel goes from `now` (the generator's read) to `new`: the
+    larger offset plus the larger half-amplitude, times the larger of the
+    two Loads' High-Z factors. Covers every mix of old and new levels and
+    Load that a part-written change can leave. None when it cannot be
+    bounded: no read of the current levels, a Load that does not parse, a
+    missing level, or NOISE on either side."""
+    if not now or now.get('wave') is None or not new.get('wave'):
+        return None
+    f_old = sg_highz_factor(now.get('load'))
+    f_new = sg_highz_factor(new.get('load'))
+    if f_old is None or f_new is None:
+        return None
+    offs, halves = [], [0.0]
+    for lv in (now, new):
+        if lv['wave'] == 'NOISE':
+            return None
+        try:
+            offs.append(abs(float(lv.get('offset'))))
+            if lv['wave'] in SG_FIELD_WAVEFORMS['amp']:
+                halves.append(abs(float(lv.get('amp'))) / 2.0)
+        except (TypeError, ValueError):
+            return None
+    return (max(offs) + max(halves)) * max(f_old, f_new)
+
+
 def sg_live_load_text(ch, source, now, new, read_error=None,
                       button_only=False, burst_was=None):
     """The default-No question for loading `source` (a preset, a bench
@@ -345,44 +372,55 @@ def sg_live_load_text(ch, source, now, new, read_error=None,
         head = f"SG CH{ch}'s output is ON."
     peak = sg_peak_v(new.get('wave'), new.get('amp'), new.get('offset'))
     factor = sg_highz_factor(new.get('load'))
-    # apply_sg_channel writes the levels before the Load, so on a Load
-    # change the new levels run for a moment at the OLD Load setting: the
-    # worse of the two is the one to quote.
-    now_factor = (sg_highz_factor(now['load'])
-                  if now and now.get('load') is not None else None)
-    worst = factor
-    if factor is not None and now_factor is not None:
-        worst = max(factor, now_factor)
     if peak is None:
         peak_text = ("not bounded (noise)" if new.get('wave') == 'NOISE'
                      else "unknown")
-    elif worst is None:
+        steady = None
+    elif factor is None:
         peak_text = (f"{peak:g} V as set (load {sg_load_text(new['load'])} "
                      f"not understood: into a High-Z input it may be more)")
-    elif worst == 1.0:
+        steady = None
+    elif factor == 1.0:
         peak_text = (f"{peak:g} V ({peak:g} kV at the DEA if CH{ch} feeds "
                      f"the Trek)")
+        steady = peak
     else:
         # The Load tooltip's 'about 2x the 50 Ohm value into open circuit'
         # (a 50 ohm source); not bench-verified on this 4055B.
-        hz = peak * worst
-        peak_text = (f"{peak:g} V as set, but with a Load set in ohms a "
-                     f"High-Z input such as the Trek may see up to about "
-                     f"{hz:.3g} V ({hz:.3g} kV at the DEA if CH{ch} feeds "
-                     f"it; not bench-verified)")
+        steady = peak * factor
+        peak_text = (f"{peak:g} V as set for {sg_load_text(new['load'])}; a "
+                     f"High-Z input such as the Trek sees about {steady:.3g} "
+                     f"V ({steady:.3g} kV at the DEA if CH{ch} feeds it; Load "
+                     f"tooltip, not bench-verified)")
     lines = [head, "",
              f"Loading this {source} changes CH{ch} at once; the output "
              f"stays as it is.", "",
              f"  Now:  {sg_levels_text(now) if now else 'not read'}",
              f"  New:  {sg_levels_text(new)}",
              f"  New peak:  {peak_text}"]
+    # The change is not written at once: apply_sg_channel sends the levels
+    # before the Load, and over USB the driver splits a long BSWV into
+    # 52-byte commands, so amplitude and offset can land apart. In between
+    # the output can pass levels neither setting has, and a failed write
+    # can leave it there.
+    bound = sg_change_bound(now, new)
+    if bound is None:
+        lines.append("  While it is written:  cannot be bounded (the current "
+                     "levels or Load were not read, or a waveform is noise); "
+                     "answer No unless you know them.")
+    elif steady is None or bound > steady * 1.001:
+        lines.append(f"  While it is written:  up to about {bound:.3g} V at a "
+                     f"High-Z input ({bound:.3g} kV at the DEA if CH{ch} "
+                     f"feeds the Trek): levels land before the Load, and over "
+                     f"USB amplitude and offset can land in separate "
+                     f"commands. If a write fails, it can stay there.")
     if now and now.get('load') is not None and new.get('load') is not None \
             and sg_highz_factor(now['load']) != factor:
         lines.append(f"  Load changes from {sg_load_text(now['load'])} to "
                      f"{sg_load_text(new['load'])}: the same numbers give "
                      f"a different real voltage, and the new levels are "
-                     f"written before the Load, so they briefly run at the "
-                     f"old setting.")
+                     f"written before the Load, so they run at the old "
+                     f"setting until the Load lands.")
     if now and now.get('polarity') and new.get('polarity') \
             and now['polarity'] != new['polarity']:
         lines.append(f"  Polarity changes from {now['polarity']} to "
@@ -10022,8 +10060,8 @@ class InstrumentControlGUI:
                     elif not returned:
                         report[ch] = "not sent (see its message)"
                     else:
-                        report[ch] = ("write failed, may be partly changed "
-                                      "(see its message; Read Instrument "
+                        report[ch] = ("may be partly changed (see any "
+                                      "error message; Read Instrument "
                                       "shows what it holds)")
                     nxt()
 

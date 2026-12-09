@@ -226,7 +226,7 @@ def sg_load_ohms(load):
     if text.upper() in ('HZ', 'HIZ', 'HIGHZ', 'HIGH-Z', SG_LOAD_HIGHZ.upper()):
         return None
     ohms = float(text)
-    if ohms <= 0:
+    if not math.isfinite(ohms) or ohms <= 0:
         raise ValueError(f"load {text!r} is not a resistance")
     return ohms
 
@@ -250,14 +250,17 @@ def sg_peak_v(wave, amp_vpp, offset_v):
         off = abs(float(offset_v))
     except (TypeError, ValueError):
         return None
+    if not math.isfinite(off):
+        return None
     if wave == 'DC':
         return off
     if wave not in SG_FIELD_WAVEFORMS['amp']:
         return None
     try:
-        return off + abs(float(amp_vpp)) / 2.0
+        peak = off + abs(float(amp_vpp)) / 2.0
     except (TypeError, ValueError):
         return None
+    return peak if math.isfinite(peak) else None
 
 
 def sg_highz_factor(load):
@@ -332,26 +335,47 @@ def sg_change_bound(now, new):
     live channel goes from `now` (the generator's read) to `new`: the
     larger offset plus the larger half-amplitude, times the larger of the
     two Loads' High-Z factors. Covers every mix of old and new levels and
-    Load that a part-written change can leave. None when it cannot be
-    bounded: no read of the current levels, a Load that does not parse, a
-    missing level, or NOISE on either side."""
-    if not now or now.get('wave') is None or not new.get('wave'):
+    Load that a part-written change can leave.
+
+    A DC channel still holds its last amplitude, and WVTP lands first, so
+    going from DC to a waveform with an amplitude runs that stored
+    amplitude around the old offset until AMP lands: the read's AMP is
+    counted for DC too, and with none the change cannot be bounded.
+
+    None when it cannot be bounded: no read of the current levels, a Load
+    that does not parse, a missing or non-finite level, NOISE, or a
+    waveform this app does not know."""
+    known = SG_FIELD_WAVEFORMS['amp'] | {'DC'}
+    if not now or now.get('wave') not in known \
+            or new.get('wave') not in known:
         return None
     f_old = sg_highz_factor(now.get('load'))
     f_new = sg_highz_factor(new.get('load'))
     if f_old is None or f_new is None:
         return None
-    offs, halves = [], [0.0]
-    for lv in (now, new):
-        if lv['wave'] == 'NOISE':
-            return None
-        try:
-            offs.append(abs(float(lv.get('offset'))))
-            if lv['wave'] in SG_FIELD_WAVEFORMS['amp']:
-                halves.append(abs(float(lv.get('amp'))) / 2.0)
-        except (TypeError, ValueError):
-            return None
+    try:
+        offs = [abs(float(now.get('offset'))), abs(float(new.get('offset')))]
+        halves = [0.0]
+        if now.get('amp') is not None or now['wave'] != 'DC':
+            halves.append(abs(float(now.get('amp'))) / 2.0)
+        elif new['wave'] != 'DC':
+            return None            # DC holding an amplitude we did not read
+        if new['wave'] != 'DC':
+            halves.append(abs(float(new.get('amp'))) / 2.0)
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in offs + halves):
+        return None
     return (max(offs) + max(halves)) * max(f_old, f_new)
+
+
+def volts_up(value):
+    """An upper bound printed with 3 significant figures, rounded UP so
+    it never reads lower than the value."""
+    if value <= 0:
+        return f"{value:g}"
+    step = 10 ** (math.floor(math.log10(value)) - 2)
+    return f"{math.ceil(value / step - 1e-9) * step:.10g}"
 
 
 def sg_live_load_text(ch, source, now, new, read_error=None,
@@ -389,9 +413,9 @@ def sg_live_load_text(ch, source, now, new, read_error=None,
         # (a 50 ohm source); not bench-verified on this 4055B.
         steady = peak * factor
         peak_text = (f"{peak:g} V as set for {sg_load_text(new['load'])}; a "
-                     f"High-Z input such as the Trek sees about {steady:.3g} "
-                     f"V ({steady:.3g} kV at the DEA if CH{ch} feeds it; Load "
-                     f"tooltip, not bench-verified)")
+                     f"High-Z input such as the Trek sees about "
+                     f"{volts_up(steady)} V ({volts_up(steady)} kV at the DEA "
+                     f"if CH{ch} feeds it; Load tooltip, not bench-verified)")
     lines = [head, "",
              f"Loading this {source} changes CH{ch} at once; the output "
              f"stays as it is.", "",
@@ -406,11 +430,12 @@ def sg_live_load_text(ch, source, now, new, read_error=None,
     bound = sg_change_bound(now, new)
     if bound is None:
         lines.append("  While it is written:  cannot be bounded (the current "
-                     "levels or Load were not read, or a waveform is noise); "
-                     "answer No unless you know them.")
-    elif steady is None or bound > steady * 1.001:
-        lines.append(f"  While it is written:  up to about {bound:.3g} V at a "
-                     f"High-Z input ({bound:.3g} kV at the DEA if CH{ch} "
+                     "levels or Load were not read, or a level, Load or "
+                     "waveform cannot be used); answer No unless you know "
+                     "them.")
+    elif steady is None or bound > steady:
+        lines.append(f"  While it is written:  up to {volts_up(bound)} V at a "
+                     f"High-Z input ({volts_up(bound)} kV at the DEA if CH{ch} "
                      f"feeds the Trek): levels land before the Load, and over "
                      f"USB amplitude and offset can land in separate "
                      f"commands. If a write fails, it can stay there.")

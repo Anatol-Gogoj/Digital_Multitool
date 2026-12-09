@@ -364,7 +364,7 @@ def test_a_load_set_for_50_ohm_says_the_high_z_peak_and_the_change():
                 'the Trek sees about 1 V (1 kV at the DEA if CH1 feeds it; '
                 'Load tooltip, not bench-verified)') in text, text
         # from SINE 2 Vpp at High-Z: (0.5 + 1) x 2 while it is written
-        assert 'While it is written:  up to about 3 V at a High-Z input ' \
+        assert 'While it is written:  up to 3 V at a High-Z input ' \
             '(3 kV at the DEA if CH1 feeds the Trek)' in text, text
         assert 'Load changes from High-Z to 50 ohm' in text, text
         assert 'run at the old setting until the Load lands' in text, text
@@ -799,7 +799,7 @@ def test_a_load_change_from_50_ohm_quotes_the_old_setting_while_written():
         {'wave': 'DC', 'offset': 0.0, 'load': '50', 'polarity': 'NOR'},
         {'wave': 'DC', 'offset': 0.5, 'load': 'HZ', 'polarity': 'NOR'})
     assert 'New peak:  0.5 V (0.5 kV' in text, text
-    assert 'While it is written:  up to about 1 V' in text, text
+    assert 'While it is written:  up to 1 V' in text, text
     assert 'Load changes from 50 ohm to High-Z' in text, text
 
 
@@ -812,7 +812,7 @@ def test_a_usb_split_write_is_inside_the_while_written_bound():
     assert gui.sg_change_bound(now, new) == 8.75
     text = gui.sg_live_load_text(1, 'preset', now, new)
     assert 'New peak:  5 V (5 kV' in text, text
-    assert 'While it is written:  up to about 8.75 V' in text, text
+    assert 'While it is written:  up to 8.75 V' in text, text
     # the other way round: the old, larger amplitude with the new offset
     # (offset lands first when the split puts AMP in the second command)
     down = gui.sg_live_load_text(
@@ -820,11 +820,56 @@ def test_a_usb_split_write_is_inside_the_while_written_bound():
                       'load': 'HZ'},
         {'wave': 'SINE', 'amp': 1.0, 'offset': 3.0, 'load': 'HZ'})
     assert 'New peak:  3.5 V' in down, down
-    assert 'While it is written:  up to about 5 V' in down, down
+    assert 'While it is written:  up to 5 V' in down, down
     # no transient above the steady peak: no line
     same = dict(new, load='HZ')
     assert 'While it is written' not in \
         gui.sg_live_load_text(1, 'preset', same, new), same
+
+
+def test_a_dc_channel_s_stored_amplitude_counts_when_going_periodic():
+    """The 4055B keeps its last AMP in DC, and WVTP lands first: DC 3 V
+    holding 18 Vpp going to SINE 1 Vpp can pass 3 + 9 V until AMP lands."""
+    new = {'wave': 'SINE', 'amp': 1.0, 'offset': 3.0, 'load': 'HZ'}
+    held = {'wave': 'DC', 'offset': 3.0, 'amp': 18.0, 'load': 'HZ'}
+    assert gui.sg_change_bound(held, new) == 12.0
+    text = gui.sg_live_load_text(1, 'preset', held, new)
+    assert 'New peak:  3.5 V' in text, text
+    assert 'While it is written:  up to 12 V' in text, text
+    # DC with no AMP in the read: the stored amplitude is unknown
+    blind = {'wave': 'DC', 'offset': 3.0, 'load': 'HZ'}
+    assert gui.sg_change_bound(blind, new) is None
+    assert 'cannot be bounded' in gui.sg_live_load_text(
+        1, 'preset', blind, new)
+    # DC to DC never runs an amplitude
+    assert gui.sg_change_bound(
+        blind, {'wave': 'DC', 'offset': 1.0, 'load': 'HZ'}) == 3.0
+
+
+def test_unknown_waves_and_non_finite_values_cannot_be_bounded():
+    dc1 = {'wave': 'DC', 'offset': 1.0, 'load': 'HZ'}
+    for now in ({'wave': 'PRBS', 'offset': 0.0, 'amp': 10.0, 'load': 'HZ'},
+                {'wave': 'SINE', 'offset': 0.0, 'amp': float('nan'),
+                 'load': 'HZ'},
+                {'wave': 'SINE', 'offset': float('inf'), 'amp': 1.0,
+                 'load': 'HZ'}):
+        assert gui.sg_change_bound(now, dc1) is None, now
+    assert gui.sg_change_bound(
+        {'wave': 'DC', 'offset': 0.0, 'amp': 1.0, 'load': 'HZ'},
+        dict(dc1, load='inf')) is None
+    assert gui.sg_highz_factor('inf') is None
+    assert gui.sg_peak_v('SINE', float('nan'), 0.0) is None
+    assert gui.sg_peak_v('DC', None, float('inf')) is None
+
+
+def test_bounds_are_printed_rounded_up():
+    assert gui.volts_up(12.345) == '12.4'
+    assert gui.volts_up(8.75) == '8.75'
+    assert gui.volts_up(1000.4) == '1010'
+    assert gui.volts_up(1.0) == '1'
+    assert gui.volts_up(0.0) == '0'
+    for v in (0.0123456, 1.2345, 9.9999, 123.456, 7.0):
+        assert float(gui.volts_up(v)) >= v, v
 
 
 def test_an_unknown_current_state_cannot_be_bounded():

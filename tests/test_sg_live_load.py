@@ -360,10 +360,12 @@ def test_a_load_set_for_50_ohm_says_the_high_z_peak_and_the_change():
         text = _questions(mb, LIVE_Q)[0][2]
         assert 'New:  DC, offset 0.5 V; load 50 ohm, polarity INVT' in \
             text, text
-        assert ('New peak:  0.5 V as set for 50 ohm, about 1 V into a '
-                'High-Z input such as the Trek (1 kV at the DEA if CH1 '
-                'feeds it)') in text, text
+        assert ('New peak:  0.5 V as set, but with a Load set in ohms a '
+                'High-Z input such as the Trek may see up to about 1 V '
+                '(1 kV at the DEA if CH1 feeds it; not bench-verified)') \
+            in text, text
         assert 'Load changes from High-Z to 50 ohm' in text, text
+        assert 'briefly run at the old setting' in text, text
         assert 'Polarity changes from NOR to INVT' in text, text
         assert 'Burst changes from OFF to ON' in text, text
 
@@ -768,9 +770,10 @@ def test_bias_and_live_channel_both_asked_in_one_profile():
             app.status_bar.text
 
 
-def test_a_write_error_in_the_apply_is_not_reported_as_sent():
-    """The apply's worker raises after its box said nothing yet: the box
-    shows the error and the status must not say sent."""
+def test_a_write_error_after_the_levels_says_partly_changed():
+    """The apply's worker raises after BSWV landed: the box shows the
+    error, and the status must say the channel may be partly changed, not
+    that nothing was sent."""
     with _patched(S._MB()) as mb:
         app = _App()
         app.sg.fail = lambda entry: entry[0] == 'set_load_polarity'
@@ -778,9 +781,23 @@ def test_a_write_error_in_the_apply_is_not_reported_as_sent():
         _go(app, app.sg_load_preset)
         assert [c[1] for c in mb.calls] == ['Configuration Error'] * 2, \
             mb.calls
+        assert app.sent(1) and app.sent(2), app.sg.writes  # levels landed
+        partly = ("write failed, may be partly changed (see its message; "
+                  "Read Instrument shows what it holds)")
         assert app.status_bar.text == (
-            "Preset 'P': SG CH1 not sent (see its message), SG CH2 not "
-            "sent (see its message)"), app.status_bar.text
+            f"Preset 'P': SG CH1 {partly}, SG CH2 {partly}"), \
+            app.status_bar.text
+
+
+def test_a_load_change_from_50_ohm_quotes_the_worse_setting():
+    """50 ohm to High-Z: the new levels run for a moment at the old
+    50 ohm setting, so the quoted peak is the 2x one."""
+    text = gui.sg_live_load_text(
+        1, 'preset',
+        {'wave': 'DC', 'offset': 0.0, 'load': '50', 'polarity': 'NOR'},
+        {'wave': 'DC', 'offset': 0.5, 'load': 'HZ', 'polarity': 'NOR'})
+    assert 'may see up to about 1 V' in text, text
+    assert 'Load changes from 50 ohm to High-Z' in text, text
 
 
 def test_the_state_read_is_drained_and_held_under_the_io_lock():

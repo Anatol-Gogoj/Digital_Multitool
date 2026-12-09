@@ -345,20 +345,31 @@ def sg_live_load_text(ch, source, now, new, read_error=None,
         head = f"SG CH{ch}'s output is ON."
     peak = sg_peak_v(new.get('wave'), new.get('amp'), new.get('offset'))
     factor = sg_highz_factor(new.get('load'))
+    # apply_sg_channel writes the levels before the Load, so on a Load
+    # change the new levels run for a moment at the OLD Load setting: the
+    # worse of the two is the one to quote.
+    now_factor = (sg_highz_factor(now['load'])
+                  if now and now.get('load') is not None else None)
+    worst = factor
+    if factor is not None and now_factor is not None:
+        worst = max(factor, now_factor)
     if peak is None:
         peak_text = ("not bounded (noise)" if new.get('wave') == 'NOISE'
                      else "unknown")
-    elif factor is None:
+    elif worst is None:
         peak_text = (f"{peak:g} V as set (load {sg_load_text(new['load'])} "
                      f"not understood: into a High-Z input it may be more)")
-    elif factor == 1.0:
+    elif worst == 1.0:
         peak_text = (f"{peak:g} V ({peak:g} kV at the DEA if CH{ch} feeds "
                      f"the Trek)")
     else:
-        hz = peak * factor
-        peak_text = (f"{peak:g} V as set for {sg_load_text(new['load'])}, "
-                     f"about {hz:.3g} V into a High-Z input such as the "
-                     f"Trek ({hz:.3g} kV at the DEA if CH{ch} feeds it)")
+        # The Load tooltip's 'about 2x the 50 Ohm value into open circuit'
+        # (a 50 ohm source); not bench-verified on this 4055B.
+        hz = peak * worst
+        peak_text = (f"{peak:g} V as set, but with a Load set in ohms a "
+                     f"High-Z input such as the Trek may see up to about "
+                     f"{hz:.3g} V ({hz:.3g} kV at the DEA if CH{ch} feeds "
+                     f"it; not bench-verified)")
     lines = [head, "",
              f"Loading this {source} changes CH{ch} at once; the output "
              f"stays as it is.", "",
@@ -369,7 +380,9 @@ def sg_live_load_text(ch, source, now, new, read_error=None,
             and sg_highz_factor(now['load']) != factor:
         lines.append(f"  Load changes from {sg_load_text(now['load'])} to "
                      f"{sg_load_text(new['load'])}: the same numbers give "
-                     f"a different real voltage.")
+                     f"a different real voltage, and the new levels are "
+                     f"written before the Load, so they briefly run at the "
+                     f"old setting.")
     if now and now.get('polarity') and new.get('polarity') \
             and now['polarity'] != new['polarity']:
         lines.append(f"  Polarity changes from {now['polarity']} to "
@@ -9994,14 +10007,24 @@ class InstrumentControlGUI:
                 # 'CH<n> configured...' once its write landed (read-back or
                 # not); a refusal, a rejected field or a write error leaves
                 # it alone and shows its own box. Clear it first, so an
-                # older 'configured' cannot count.
+                # older 'configured' cannot count. It calls _then at once
+                # when it sends nothing (a refusal, a rejected field), and
+                # from its finish once its worker ran: a write error there
+                # can come after the levels landed (BSWV goes first), so
+                # the channel may be partly changed.
                 self.status_bar.config(text=f"Loading SG CH{ch}...")
+                returned = []
 
                 def then():
                     text = str(self.status_bar.cget('text'))
-                    report[ch] = ("sent" if text.startswith(
-                        f"CH{ch} configured")
-                        else "not sent (see its message)")
+                    if text.startswith(f"CH{ch} configured"):
+                        report[ch] = "sent"
+                    elif not returned:
+                        report[ch] = "not sent (see its message)"
+                    else:
+                        report[ch] = ("write failed, may be partly changed "
+                                      "(see its message; Read Instrument "
+                                      "shows what it holds)")
                     nxt()
 
                 try:
@@ -10010,6 +10033,7 @@ class InstrumentControlGUI:
                     report[ch] = f"not sent (bad value: {e})"
                     messagebox.showerror("Load Error", f"SG CH{ch}: {e}")
                     nxt()
+                returned.append(True)
 
             if not self._run_bg(work, decided, busy='sg-io'):
                 report[ch] = "not loaded (the SG was busy, load again)"

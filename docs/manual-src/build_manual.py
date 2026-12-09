@@ -44,8 +44,9 @@ _sh["cautions"][0] = (
 _sh["cautions"][1] = (
     "Loading a bench profile immediately rewrites every connected "
     "instrument's settings. Sig-gen outputs are never switched, but a "
-    "channel whose output is ON is asked about first (default No), and so "
-    "is a profile that would turn the LCR DC bias ON. Don't load one "
+    "channel that is ON, whose Output button shows ON, or whose state "
+    "cannot be read is asked about first (default No), and so is a "
+    "profile that would turn the LCR DC bias ON. Don't load one "
     "mid-measurement.")
 _sh["cautions"][4] = (
     "On Windows the brown “Linux bench only” connection lines and "

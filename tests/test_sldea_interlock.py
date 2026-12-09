@@ -57,6 +57,8 @@ G = gui.InstrumentControlGUI
 # the questions a LIVE run asks with no scope connected (the stub has none)
 LIVE_OK = {'No current monitoring': True, 'Energize HV?': True}
 SWEEP_Q = 'Stepped sweep still running'
+# the Webcam stepped capture's own question before it starts (#521)
+CAM_Q = gui.CAM_STEP_Q
 BUSY = 'SLDEA — run blocked'
 # unrelated background work that must never hold a run off
 OTHER_JOBS = {'connect', 'scope-io', 'psu-io', 'lcr-io', 'dmm-io',
@@ -138,6 +140,14 @@ class _FakeSG:
 
     def burst_trigger(self, channel):
         self._rec('burst_trigger', channel)
+
+    def get_output_dict(self, channel, check_echo=False):
+        # A read, not recorded: the OUTP? the Webcam stepped capture's box
+        # and zero read-back make (#521), answering the last set_output
+        ons = [w[3][0] for w in self.writes
+               if w[1] == 'set_output' and w[2] == channel]
+        return {'state': bool(ons and ons[-1]), 'load': 'HZ',
+                'polarity': 'NOR'}
 
 
 class _MB:
@@ -826,13 +836,14 @@ def test_the_gate_judges_a_sweep_by_the_channel_it_started_on():
     channel, and a CH2 sweep with the box turned to 1 is still only asked
     about."""
     for sweep_ch, box, refused in (('1', '2', True), ('2', '1', False)):
-        mb = _MB(dict(LIVE_OK, **{SWEEP_Q: False}))
+        mb = _MB(dict(LIVE_OK, **{SWEEP_Q: False, CAM_Q: True}))
         with _tempfile.TemporaryDirectory() as tmp, _patched(mb):
             app = _App(tmp, dry=False, sgch=1)
             app.cam_sg_ch = _var(sweep_ch)
             app.cam_step_dwell = _var('30')      # parked mid-dwell
             app._cam_start_sequence()
             assert _wait_for(lambda: app.sg.writes), "sweep never wrote"
+            mb.calls.clear()                     # its own box (#521)
             app.cam_sg_ch = _var(box)            # retargeted mid-sweep
             app.events = []
             app.sldea_run()
@@ -909,7 +920,7 @@ def test_a_new_capture_never_displaces_a_worker_still_stopping():
 
 
 def test_the_webcam_starters_record_what_they_started():
-    with _tempfile.TemporaryDirectory() as tmp, _patched(_MB()):
+    with _tempfile.TemporaryDirectory() as tmp, _patched(_MB({CAM_Q: True})):
         app = _App(tmp)
         app.cam_sg_ch = _var('2')
         app._cam_start_sequence()
@@ -958,8 +969,13 @@ def test_the_sweep_leaves_a_live_runs_other_channel_alone():
         app = _App(tmp)
         app._sldea_live_ch = 2
         events = _sweep(app, ch=1)
-        assert [w[3][0]['OFST'] for w in app.sg.writes] == [2.0, 3.0, 4.0]
+        assert [w[3][0]['OFST'] for w in app.sg.writes
+                if w[1] == 'set_basic_wave'] == [2.0, 3.0, 4.0]
+        # its own channel zeroed at the end (#521), the run's not touched
+        assert [w[1:] for w in app.sg.writes[3:]] == [
+            ('set_offset', 1, (0.0,)), ('set_output', 1, (False,))]
         assert events[-1][0] == 'done', events
+        assert events[-1][4] is True and events[-1][5] is True, events
 
 
 def test_the_timed_capture_never_fires_a_trigger_on_a_live_channel():
@@ -987,12 +1003,13 @@ def test_the_timed_capture_never_fires_a_trigger_on_a_live_channel():
 # --------------------------------------------------------------------------
 
 def test_end_to_end_a_real_sweep_holds_off_a_live_run_until_it_stops():
-    mb = _MB(LIVE_OK)
+    mb = _MB(dict(LIVE_OK, **{CAM_Q: True}))
     with _tempfile.TemporaryDirectory() as tmp, _patched(mb):
         app = _App(tmp, dry=False, sgch=1)
         app.cam_step_dwell = _var('30')          # parked mid-dwell
         app._cam_start_sequence()
         assert _wait_for(lambda: app.sg.writes), "sweep never wrote"
+        mb.calls.clear()                         # its own box (#521)
         app.events = []
         app.sldea_run()
         _assert_refused(app, mb)
@@ -1001,9 +1018,15 @@ def test_end_to_end_a_real_sweep_holds_off_a_live_run_until_it_stops():
         assert not app.cam_seq_thread.is_alive()
         app.sldea_run()
         assert app.worker_done.wait(5) and app._sldea_live_ch == 1
-        # the sweep wrote exactly its one level, all before the run began
+        # the sweep wrote exactly its one level, and zeroed CH1 after Stop
+        # (#521), all before the run began
         assert [w[1:] for w in app.sg.writes] == [
-            ('set_basic_wave', 1, ({'OFST': 2.5},))], app.sg.writes
+            ('set_basic_wave', 1, ({'OFST': 2.5},)),
+            ('set_offset', 1, (0.0,)), ('set_output', 1, (False,))], \
+            app.sg.writes
+        # and read OFF back: the zero went through
+        [evt] = [e for e in _drain(app.cam_seq_queue) if e[0] == 'stopped']
+        assert evt[4] is True and evt[5] is True, evt
 
 
 def test_end_to_end_a_stalled_write_holds_off_the_next_capture_and_the_run():
@@ -1012,12 +1035,13 @@ def test_end_to_end_a_stalled_write_holds_off_the_next_capture_and_the_run():
     instrument lock. A new capture used to replace cam_seq_thread and hide
     that worker from the gate, and the write then landed after the run had
     set up its channel. Now neither may start until the worker is gone."""
-    mb = _MB(LIVE_OK)
+    mb = _MB(dict(LIVE_OK, **{CAM_Q: True}))
     with _tempfile.TemporaryDirectory() as tmp, _patched(mb):
         app = _App(tmp, dry=False, sgch=1)
         app.sg.hold = _threading.Event()
         app._cam_start_sequence()                # its write sticks
         assert app.sg.held.wait(5), "the sweep never reached its write"
+        mb.calls.clear()                         # its own box (#521)
         worker = app.cam_seq_thread
         app.cam_toggle_sequence()                # Stop: flag off, alive
         app._cam_start_timed()
@@ -1032,7 +1056,11 @@ def test_end_to_end_a_stalled_write_holds_off_the_next_capture_and_the_run():
         assert not worker.is_alive()
         app.sldea_run()
         assert app.worker_done.wait(5) and app._sldea_live_ch == 1
-        assert [w[1:3] for w in app.sg.writes] == [('set_basic_wave', 1)]
+        assert [w[1:3] for w in app.sg.writes] == [
+            ('set_basic_wave', 1), ('set_offset', 1), ('set_output', 1)]
+        [evt] = [e for e in _drain(app.cam_seq_queue)
+                 if e[0] in ('stopped', 'done', 'error')]
+        assert evt[0] == 'stopped' and evt[4] is True, evt
 
 
 def test_the_live_claim_lasts_until_the_trek_is_zeroed_abort_included():

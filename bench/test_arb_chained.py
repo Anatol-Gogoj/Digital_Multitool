@@ -23,10 +23,21 @@ truncated):
   3. WVDT? readback of the 1024-pt wave; byte-diff vs what was sent
   4. select CHNK1024, TrueArb SRATE, ARWV/SRATE readbacks
 
-    .venv/bin/python test_arb_chained.py --resource 'TCPIP0::<ip>::INSTR'
+    .venv/bin/python bench/test_arb_chained.py --sg 2 \\
+        --resource 'TCPIP0::<sg-address>::INSTR'
 
-Run against USB (no --resource) to confirm upload_arb correctly REFUSES
-rather than wedging/truncating.
+The resource is --resource, else the SCPI_SG_LAN environment variable,
+else USB discovery. Run against USB (no --resource, SCPI_SG_LAN unset) to
+confirm upload_arb correctly REFUSES rather than wedging/truncating.
+
+HV precaution (#525): this script never switches an output on, but it
+selects an arb on the --sg channel (BSWV WVTP,ARB changes a channel's
+live waveform), and whether a WVDT write does too is not known. On the
+SLDEA bench SG CH1 feeds the Trek (1 V = 1 kV). --sg has no default; the
+script waits for a typed "yes" before any write to the SG, switches the
+channel's output OFF before the first upload, and on every exit after
+that (pass, failure, error, Ctrl+C, SIGTERM, SIGHUP) sets the channel's
+offset to 0 V and switches its output OFF.
 """
 # Runnable from anywhere: put the repo root (one level up) on sys.path
 # so the app modules import when this file is executed directly.
@@ -34,6 +45,8 @@ import os as _os
 import sys as _sys
 _sys.path.insert(0, _os.path.dirname(_os.path.dirname(
     _os.path.abspath(__file__))))
+# The shared HV guard lives beside this script.
+_sys.path.insert(1, _os.path.dirname(_os.path.abspath(__file__)))
 import sys
 import math
 import time
@@ -41,6 +54,7 @@ import struct
 import argparse
 
 from instruments import BK4055B
+import sg_bench_guard as guard
 
 
 def alive(sg, tag, wait=1.0):
@@ -71,21 +85,8 @@ def read_wvdt_payload(sg, name):
     return raw[idx + len(marker):].rstrip(b'\n')
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument('--sg', type=int, default=1, choices=(1, 2))
-    ap.add_argument('--resource', default=None,
-                    help="VISA resource, e.g. TCPIP0::192.168.1.50::INSTR "
-                         "(default: USB auto-discovery)")
-    args = ap.parse_args()
-
-    print("Connecting...")
-    sg = BK4055B(resource=args.resource)
-    print(f"  {sg.resource}")
-    print(f"  {sg.idn}")
-    if not alive(sg, 'baseline', wait=0):
-        return 2
-
+def _stages(sg, args):
+    """Upload, readback and TrueArb stages; returns the exit code."""
     payloads = {}
     for npts in (8, 256, 1024):
         name = f'CHNK{npts}'
@@ -130,12 +131,46 @@ def main():
     except Exception as e:
         print(f"  readback failed: {type(e).__name__}")
     ok = alive(sg, 'final')
-    sg.close()
     if ok:
         print(">> FULL PIPELINE VERIFIED (upload + readback + TrueArb). "
               "Run test_arb_scope.py next for the analog shape check.")
     return 0 if ok else 1
 
 
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    guard.add_sg_arguments(ap, "to upload to and select the arb on")
+    args = ap.parse_args(argv)
+    guard.require_sg(ap, args)
+    resource, source = guard.resolve_resource(args.resource)
+
+    print(f"Connecting (SG via {source})...")
+    sg = BK4055B(resource=resource)
+    restore = None     # set (armed) just before the first write to the SG
+    zeroed = True
+    rc = None
+    try:
+        print(f"  {sg.resource}")
+        print(f"  {sg.idn}")
+        if not alive(sg, 'baseline', wait=0):
+            return 2
+        if not guard.confirm(
+                args.sg, "this test switches the output OFF, uploads arbs "
+                         "and selects one on this channel. It never "
+                         "switches the output ON."):
+            return guard.EXIT_NOT_CONFIRMED
+        restore = guard.arm(sg, args.sg)
+        sg.set_output(args.sg, False)
+        rc = _stages(sg, args)
+    except KeyboardInterrupt:
+        print(guard.stopped_text(args.sg, restore is not None))
+        rc = guard.EXIT_CTRL_C
+    finally:
+        if restore is not None or guard.armed(sg):
+            zeroed = guard.disarm(sg, args.sg, restore)
+        sg.close()
+    return rc if zeroed else guard.EXIT_NOT_ZEROED
+
+
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(guard.run_main(main))

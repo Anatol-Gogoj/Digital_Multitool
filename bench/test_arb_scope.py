@@ -11,10 +11,21 @@ Shape is checked two ways (see arb_compare):
   - harmonic distance d : FFT-magnitude (spectral) difference (smaller better)
 
 Wire ONE sig gen output to ONE scope input, then:
-    .venv/bin/python test_arb_scope.py --sg 2 --scope 1
+    .venv/bin/python bench/test_arb_scope.py --sg 2 --scope 1
 
-The sig gen LOAD is set to High-Z (matches the scope's 1 MOhm input); the
-output is turned off when the run finishes.
+Arb upload is LAN-only (README, 4055B quirks): the SG resource is
+--resource, else the SCPI_SG_LAN environment variable, else USB discovery,
+where upload_arb refuses before anything is played.
+
+HV WARNING (#525): on the SLDEA bench SG CH1 feeds the Trek, where 1 V at
+the SG is 1 kV at the fixture; this plan plays 2 Vpp arbs (shown as up
+to 2 V peak, see ARB_PEAK_BOUND). Move the BNC off the Trek control input
+first, or switch the Trek HV off at its front panel. --sg has no default;
+the script shows the channel and the peak volts and waits for a typed
+"yes" before any write to the SG, and on every exit after that (pass,
+failure, error, Ctrl+C, SIGTERM, SIGHUP) it sets the channel's offset to
+0 V and switches its output OFF. The sig gen LOAD is set to High-Z
+(matches the scope's 1 MOhm input).
 """
 # Runnable from anywhere: put the repo root (one level up) on sys.path
 # so the app modules import when this file is executed directly.
@@ -22,6 +33,8 @@ import os as _os
 import sys as _sys
 _sys.path.insert(0, _os.path.dirname(_os.path.dirname(
     _os.path.abspath(__file__))))
+# The shared HV guard lives beside this script.
+_sys.path.insert(1, _os.path.dirname(_os.path.abspath(__file__)))
 import sys
 import math
 import time
@@ -32,9 +45,15 @@ import argparse
 from instruments import BK4055B, TekMSO24
 import arb_build as ab
 import arb_compare as ac
+import sg_bench_guard as guard
 
 FREQ = 1_000          # fundamental Hz
 AMP_VPP = 2.0         # into High-Z
+# What the operator is told before the output goes ON: the whole swing.
+# AMP_VPP/2 holds if the 4055B maps int16 full scale to +-AMP/2; whether it
+# stretches an asymmetric arb to AMP peak-to-peak around 0 V instead is not
+# bench-verified, so the prompt shows the bound that covers both.
+ARB_PEAK_BOUND = AMP_VPP
 CORR_MIN = 0.95       # shape correlation to pass
 HD_MAX = 0.25         # harmonic-profile distance, informational/secondary
 AMP_TOL = 0.15
@@ -92,6 +111,9 @@ def run_case(sg, scope, sg_ch, scope_ch, label, samples):
     # Short buffer + TrueArb: play npts points at FREQ*npts Sa/s so the output
     # period is 1/FREQ. Avoids the 32 KB DDS upload that wedges USBTMC (#20).
     npts = sg.ARB_DEFAULT_POINTS
+    # Off before each upload: a stop that cuts an arb transfer short must
+    # not leave the previous arb playing.
+    sg.set_output(sg_ch, False)
     name = sg.upload_arb(sg_ch, label.split()[0], samples, points=npts,
                          freq_hz=FREQ, amp_vpp=AMP_VPP, offset_v=0.0)
     sg.select_arb(sg_ch, name)
@@ -183,49 +205,69 @@ def readback_check(sg, ch):
         print('wave1 readback error:', type(e).__name__, e)
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description="Arbitrary-waveform sig gen -> scope self-test")
-    ap.add_argument('--sg', type=int, default=2, choices=(1, 2))
+    guard.add_sg_arguments(ap, "that is wired to the scope")
     ap.add_argument('--scope', type=int, default=1)
     ap.add_argument('--readback', action='store_true',
                     help="upload a sine, read it back with WVDT? and diff the "
                          "bytes (no scope) -- isolates transport vs playback")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    guard.require_sg(ap, args)
+    resource, source = guard.resolve_resource(args.resource)
 
-    if args.readback:
-        print("Connecting (sig gen only)...")
-        sg = BK4055B()
-        print(f"  sig gen: {sg.idn}")
-        try:
-            readback_check(sg, args.sg)
-        finally:
-            sg.close()
-        return 0
-
-    print("Connecting...")
-    sg = BK4055B()
-    scope = TekMSO24()
-    print(f"  sig gen: {sg.idn}")
-    print(f"  scope:   {scope.idn}")
-    print(f"=== arb self-test: sig gen CH{args.sg} -> scope CH{args.scope} "
-          f"@ {FREQ} Hz, {AMP_VPP} Vpp ===")
-
-    sg.set_load_polarity(args.sg, load='HZ', polarity='NOR')
-    scope.set_channel_enable(args.scope, True)
-
+    print(f"Connecting{' (sig gen only)' if args.readback else ''} "
+          f"(SG via {source})...")
+    sg = BK4055B(resource=resource)
+    scope = None
+    restore = None     # set (armed) just before the first write to the SG
+    zeroed = True
     passed = 0
+    rc = None
     try:
-        for label, samples in CASES:
-            if run_case(sg, scope, args.sg, args.scope, label, samples):
-                passed += 1
+        print(f"  sig gen: {sg.idn}")
+        if args.readback:
+            if not guard.confirm(
+                    args.sg, "this check switches the output OFF, uploads a "
+                             "sine and reads it back. It never switches the "
+                             "output ON."):
+                return guard.EXIT_NOT_CONFIRMED
+            restore = guard.arm(sg, args.sg)
+            sg.set_output(args.sg, False)
+            readback_check(sg, args.sg)
+            rc = 0
+        else:
+            scope = TekMSO24()
+            print(f"  scope:   {scope.idn}")
+            if not guard.confirm(
+                    args.sg, f"this self-test uploads {len(CASES)} arbs and "
+                             f"switches the output ON at {FREQ} Hz, "
+                             f"{AMP_VPP} Vpp, wired to scope CH{args.scope}.",
+                    peak_v=ARB_PEAK_BOUND):
+                return guard.EXIT_NOT_CONFIRMED
+            restore = guard.arm(sg, args.sg)
+            # A known start: nothing on until the first arb is loaded.
+            sg.set_output(args.sg, False)
+            sg.set_load_polarity(args.sg, load='HZ', polarity='NOR')
+            scope.set_channel_enable(args.scope, True)
+            for label, samples in CASES:
+                if run_case(sg, scope, args.sg, args.scope, label, samples):
+                    passed += 1
+    except KeyboardInterrupt:
+        print(guard.stopped_text(args.sg, restore is not None))
+        rc = guard.EXIT_CTRL_C
     finally:
-        sg.set_output(args.sg, False)
+        if restore is not None or guard.armed(sg):
+            zeroed = guard.disarm(sg, args.sg, restore)
         sg.close()
-        scope.close()
+        if scope is not None:
+            scope.close()
 
-    print(f"\n{passed}/{len(CASES)} passed.")
-    return 0 if passed == len(CASES) else 1
+    if rc is None:
+        print(f"\n{passed}/{len(CASES)} passed.")
+        rc = 0 if passed == len(CASES) else 1
+    return rc if zeroed else guard.EXIT_NOT_ZEROED
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(guard.run_main(main))
